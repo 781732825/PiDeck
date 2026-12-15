@@ -49,6 +49,7 @@ import { useProjectRuntimeCapabilities } from "./hooks/useRuntimeCapabilities";
 import { useSessionRuntimeBridge } from "./hooks/useSessionRuntimeBridge";
 import { useAgentLoadNotice } from "./hooks/useAgentLoadNotice";
 import { useArchMismatchNotice } from "./hooks/useArchMismatchNotice";
+import { useWindowFullScreenFlag } from "./hooks/useWindowFullScreenFlag";
 import { useAnnouncementNotifier } from "./hooks/useAnnouncementNotifier";
 import { useStarReminder } from "./hooks/useStarReminder";
 import { useModelsVerifyNotifier } from "./hooks/useModelsVerifyNotifier";
@@ -118,6 +119,7 @@ import {
 	removeSessionStateAtom,
 	requestSidebarRevealProjectAtom,
 	replaceProjectInventoryAtom,
+	dropSessionRuntimesAtom,
 	replaceProjectSessionsAtom,
 	sessionStatusInSidebarAtom,
 	sessionRecordByIdAtomFamily,
@@ -179,6 +181,7 @@ import { WorkbenchShell } from "./components/workbench/WorkbenchShell";
 
 import { usePiEnvironmentGuide } from "./hooks/usePiEnvironmentGuide";
 import { navigateTo } from "./components/app/BrowserPanel";
+import { BrowserLinkContext } from "./components/app/BrowserLinkContext";
 import { createDefaultAppSettings } from "../../shared/types";
 import { parseSessionStatusPlacement, placementShowsSidebarPanel } from "../../shared/sessionStatusPlacement";
 import type {
@@ -211,16 +214,9 @@ export function App() {
 			<div className="boot-screen root-loading">
 				{/* 与 EmptyState / index.html 启动标同一套 π path */}
 				<div className="boot-logo root-loading-logo" aria-hidden="true">
-					<svg viewBox="140 140 520 520" width="48" height="48">
-						<defs>
-							<linearGradient id="root-loading-logo-silver" x1="0.2" y1="0" x2="0.8" y2="1">
-								<stop stopColor="#ffffff" />
-								<stop offset="0.5" stopColor="#f4f4f5" />
-								<stop offset="1" stopColor="#a7a8ab" />
-							</linearGradient>
-						</defs>
-						<path fill="url(#root-loading-logo-silver)" fillRule="evenodd" d="M165.29 165.29H517.36V400H400V517.36H282.65V634.72H165.29ZM282.65 282.65V400H400V282.65Z" />
-						<path fill="url(#root-loading-logo-silver)" d="M517.36 400H634.72V634.72H517.36Z" />
+					<svg viewBox="165.29 165.29 469.43 469.43">
+						<path fill="#18181b" fillRule="evenodd" d="M165.29 165.29H517.36V400H400V517.36H282.65V634.72H165.29ZM282.65 282.65V400H400V282.65Z" />
+						<path fill="#18181b" d="M517.36 400H634.72V634.72H517.36Z" />
 					</svg>
 				</div>
 				<strong className="text-[40px] font-bold tracking-[0.06em]">PiDeck</strong>
@@ -246,6 +242,8 @@ export function App() {
 	const settingsPageActive = useAtomValue(settingsOpenAtom);
 	const setCurrentSessionId = useSetAtom(currentSessionIdAtom);
 	const replaceProjectSessions = useSetAtom(replaceProjectSessionsAtom);
+	// 目录对账：目录里已不存在的会话，运行态一并收敛（详见 useProjectSyncInput.dropSessionRuntimes）。
+	const dropSessionRuntimes = useSetAtom(dropSessionRuntimesAtom);
 	const openAutomationPage = useSetAtom(openAutomationPageAtom);
 	const openAgentMarketPage = useSetAtom(openAgentMarketPageAtom);
 	const openFavoritesPage = useSetAtom(openFavoritesPageAtom);
@@ -507,6 +505,7 @@ export function App() {
 		setProjects,
 		setActiveProjectId,
 		replaceProjectSessions,
+		dropSessionRuntimes,
 		api: {
 			projects: { list: api.projects.list },
 			settings: { get: api.settings.get },
@@ -637,9 +636,9 @@ export function App() {
 	useEffect(() => {
 		setTurnFlowSettings({
 			expandInterimDuringStream: settings.expandInterimDuringStream,
-			processGroupDisplay: settings.processGroupDisplay,
+			expandLatestProcessGroup: settings.expandLatestProcessGroup,
 		});
-	}, [settings.expandInterimDuringStream, settings.processGroupDisplay, setTurnFlowSettings]);
+	}, [settings.expandInterimDuringStream, settings.expandLatestProcessGroup, setTurnFlowSettings]);
 
 	// 新建会话默认后端同步给根级组件（并行问询 AskPanel 等不持有 settings props）。
 	const setDefaultAgentBackend = useSetAtom(defaultAgentBackendAtom);
@@ -948,7 +947,7 @@ export function App() {
 	});
 	// 激活 Agent 数量告警：受设置 agentCountReminderEnabled 控制（默认开启），每个启动周期提示一次
 	useAgentLoadNotice(settings.agentCountReminderEnabled);
-	useTpsDisplayMode(settings.tpsDisplayMode);
+	useTpsDisplayMode(settings.tpsDisplayMode, settings.hiddenComposerMetrics);
 	useSendShortcut(settings.sendShortcut);
 
 	// 架构错包检测：x64 包跑在 Apple Silicon（Rosetta）下时提示换装 arm64 原生包（可永久关闭）
@@ -1073,12 +1072,12 @@ export function App() {
 		diffFilePath,
 		openWorkspaceFileDiff,
 		openCommitFileDiff,
+		showGitDiff,
 		closeGitDiff,
 		dismissGitDiff,
 		gitDiffDisplayMode,
 		gitDrawerDiff,
 		toggleGitDiffDisplayMode,
-		closeEditor,
 	} = useFileEditor({
 		activeProjectId,
 		activeProjectIdRef,
@@ -1250,13 +1249,15 @@ export function App() {
 		onCreated: () => workspace.openDrawerForce("sideTask"),
 	});
 
-	// 外部链接与本地服务 Web UI 共用同一个出口：强制打开 browser 抽屉 + 内置浏览器新建 tab。
-	const openInBrowser = (url: string) => {
-		workspace.openDrawerForce("browser");
-		navigateTo(url);
-	};
+	const openInBrowser = useCallback(
+		(url: string) => {
+			if (workspace.drawerPinnedPanel && workspace.drawerPinnedPanel !== "browser") workspace.openBrowser();
+			else workspace.openDrawerForce("browser");
+			navigateTo(url);
+		},
+		[workspace.drawerPinnedPanel, workspace.openBrowser, workspace.openDrawerForce],
+	);
 
-	// 关闭 Tab / 分屏退栏时的焦点切换：只改 currentSession，不碰 Tab 登记
 	useEffect(() => {
 		workspaceChrome.bindFocusHandlers({
 			focusSession: (projectId, sessionId) => {
@@ -1630,6 +1631,8 @@ export function App() {
 			settingsSessionSortMode={settings.sessionSortMode}
 			settingsProjectSortMode={settings.projectSortMode}
 			stickyGroupHeaders={settings.sidebarStickyGroupHeaders === true}
+			sessionPageSize={settings.sidebarSessionPageSize}
+			recentPageSize={settings.sidebarRecentPageSize}
 			settingsLoaded={settingsLoaded}
 			onExpandedProjectsReady={() => setExpandedProjectsReady(true)}
 			// 关于弹框：版本号/官网/GitHub 链接数据来自 AppInfo IPC（上方 useEffect 已拉取）
@@ -1908,6 +1911,8 @@ export function App() {
 		});
 	}, []);
 
+	useWindowFullScreenFlag();
+
 	const selectWorkbenchTab = (id: string) => {
 		workbench.revealContent();
 		if (id.startsWith("git-diff:")) return;
@@ -1993,14 +1998,12 @@ export function App() {
 			activeTab={activeTab}
 			editorMode={simpleMode ? workbench.layout : editorMode}
 			onToggleEditorMode={workbench.onToggleEditorMode}
-			onCloseEditor={() => {
-				if (simpleMode && activeTab) requestCloseEditorTab(activeTab.id);
-				else closeEditor();
-			}}
+			onCloseEditor={requestCloseEditorTab}
 			readContent={readEditorFileContent}
 			readOriginalContent={readEditorOriginalContent}
 			saveContent={saveEditorFileContent}
 			onAllowSaveTab={allowSaveEditorTab}
+			onOpenInBrowser={openInBrowser}
 		/>
 	) : null;
 
@@ -2062,6 +2065,7 @@ export function App() {
 		gitDiffDisplayMode,
 		openCommitFileDiff,
 		openWorkspaceFileDiff,
+		showGitDiff,
 		toggleGitDiffDisplayMode,
 		closeGitDiff,
 		dismissGitDiff,
@@ -2116,46 +2120,46 @@ export function App() {
 	});
 
 	return (
-		<WorkbenchShell
-			identity={{ activeAgent, activeProject, activeProjectId, currentSession, currentSessionId, projects, settings, appInfo }}
-			chrome={{
-				simpleMode,
-				listCollapsed,
-				listWidth,
-				drawer: { workspace, drawer, drawerCollapsed, drawerWidth, drawerPorts, scratchPad, sideTasks, forkAtEntry },
-				panes: { bootstrapProps, quickTask, sessionPaneServices, chatPaneRef, terminalRowHeight, workbenchContentWidth: workbench.contentWidth, sidebarContentNode, chatPaneContentNode, sessionStatusPlacement },
-				rewindSupported,
-				rpcLogTabTargetAgentId,
-			}}
-			events={{
-				showToast,
-				setListCollapsed,
-				setListWidth,
-				setDrawerCollapsed,
-				setDrawerWidth,
-				toggleListCollapsed,
-				toggleRightDrawer,
-				handleToolDrawerAction,
-				focusSessionPane,
-				createSessionDraftWithTab,
-				openSidebarSessionByIdWithTab,
-			}}
-			rootDialogs={<WorkbenchDialogs palette={{ commandPaletteOpen, setCommandPaletteOpen, commandPaletteCommands, openCommandPalette, activeProjectId, activeProjectHasBusyAgent, settingsPageActive, quickTaskActive: quickTask.active }} cuaApproval={cuaApproval} />}
-		>
-			<WorkbenchFileOverlays
-				menu={{ fileMenu, hasClipboardFiles }}
-				editing={{ creatingFile, creatingFileInput, renamingFile, renamingFileInput, rename }}
-				resources={{ projectResourcesProject }}
-				events={{ setFileMenu, setCreatingFile, setCreatingFileInput, setRenamingFile, setRenamingFileInput, setProjectResourcesProject, refreshVisibleFiles, showToast, overlays }}
-			/>
-			<WorkbenchAppOverlays
-				environment={{ environmentDialog, setEnvironmentDialog, piStatus, piChecking, piGuide, piUpdate, dshRuntimeStatus, settings, store, setSettings }}
-				enrollment={{ refreshProjects, selectProjectCommand, requestSidebarRevealProject, syncDshForeignSessionsIfEnabled, announceProjectAdded, importFlow, directoryImport }}
-				session={{ overlays, handleFeedbackCreateSession, previewImage, setPreviewImage, externalPathOpenDialog, proxyDialogSessionId, setProxyDialogSessionId, activeProject, currentSessionId, handleAgentSendToSession, editorsOpen, externalEditors, editorsAnchor, editorsTargetPath, workspace }}
-				events={{ showToast }}
-			/>
-		</WorkbenchShell>
+		<BrowserLinkContext.Provider value={window.piDesktop ? openInBrowser : undefined}>
+			<WorkbenchShell
+				identity={{ activeAgent, activeProject, activeProjectId, currentSession, currentSessionId, projects, settings, appInfo }}
+				chrome={{
+					simpleMode,
+					listCollapsed,
+					listWidth,
+					drawer: { workspace, drawer, drawerCollapsed, drawerWidth, drawerPorts, scratchPad, sideTasks, forkAtEntry },
+					panes: { bootstrapProps, quickTask, sessionPaneServices, chatPaneRef, terminalRowHeight, workbenchContentWidth: workbench.contentWidth, sidebarContentNode, chatPaneContentNode, sessionStatusPlacement },
+					rewindSupported,
+					rpcLogTabTargetAgentId,
+				}}
+				events={{
+					showToast,
+					setListCollapsed,
+					setListWidth,
+					setDrawerCollapsed,
+					setDrawerWidth,
+					toggleListCollapsed,
+					toggleRightDrawer,
+					handleToolDrawerAction,
+					focusSessionPane,
+					createSessionDraftWithTab,
+					openSidebarSessionByIdWithTab,
+				}}
+				rootDialogs={<WorkbenchDialogs palette={{ commandPaletteOpen, setCommandPaletteOpen, commandPaletteCommands, openCommandPalette, activeProjectId, activeProjectHasBusyAgent, settingsPageActive, quickTaskActive: quickTask.active }} cuaApproval={cuaApproval} />}
+			>
+				<WorkbenchFileOverlays
+					menu={{ fileMenu, hasClipboardFiles }}
+					editing={{ creatingFile, creatingFileInput, renamingFile, renamingFileInput, rename }}
+					resources={{ projectResourcesProject }}
+					events={{ setFileMenu, setCreatingFile, setCreatingFileInput, setRenamingFile, setRenamingFileInput, setProjectResourcesProject, refreshVisibleFiles, showToast, overlays }}
+				/>
+				<WorkbenchAppOverlays
+					environment={{ environmentDialog, setEnvironmentDialog, piStatus, piChecking, piGuide, piUpdate, dshRuntimeStatus, settings, store, setSettings }}
+					enrollment={{ refreshProjects, selectProjectCommand, requestSidebarRevealProject, syncDshForeignSessionsIfEnabled, announceProjectAdded, importFlow, directoryImport }}
+					session={{ overlays, handleFeedbackCreateSession, previewImage, setPreviewImage, externalPathOpenDialog, proxyDialogSessionId, setProxyDialogSessionId, activeProject, currentSessionId, handleAgentSendToSession, editorsOpen, externalEditors, editorsAnchor, editorsTargetPath, workspace }}
+					events={{ showToast }}
+				/>
+			</WorkbenchShell>
+		</BrowserLinkContext.Provider>
 	);
 }
-
-// test

@@ -9,8 +9,9 @@
  * （用户反馈：选了 OpenCode 却看不出来是 OpenCode 还是 Codex）。
  */
 import type { AcpToolConfig } from "../../../../shared/types/acp";
+import { isAntigravityAcpCommand } from "../../../../shared/acpToolPresets";
 
-export type AcpToolBrand = "gemini" | "claude" | "codex" | "kimi" | "qwen" | "qoder" | "opencode" | "cursor" | "codebuddy" | "minimax" | "mimo" | "copilot" | "kilo" | "cline" | "generic";
+export type AcpToolBrand = "gemini" | "antigravity" | "claude" | "codex" | "kimi" | "qwen" | "qoder" | "opencode" | "cursor" | "codebuddy" | "minimax" | "mimo" | "copilot" | "kilo" | "cline" | "generic";
 
 /**
  * 关键词表，**顺序敏感**：
@@ -19,6 +20,7 @@ export type AcpToolBrand = "gemini" | "claude" | "codex" | "kimi" | "qwen" | "qo
  *   否则 `npx -y @agentclientprotocol/claude-agent-acp` 会被判成 cursor。
  */
 const BRAND_KEYWORDS: ReadonlyArray<readonly [AcpToolBrand, readonly string[]]> = [
+	["antigravity", ["antigravity"]],
 	["claude", ["claude"]],
 	["codex", ["codex"]],
 	["codebuddy", ["codebuddy"]],
@@ -42,6 +44,7 @@ const BRAND_KEYWORDS: ReadonlyArray<readonly [AcpToolBrand, readonly string[]]> 
 
 /** 判定文本 = 命令 + 参数 + 显示名（小写）：npx 包名里就是品牌名，用户改的显示名也算线索。 */
 export function resolveAcpToolBrand(tool: Pick<AcpToolConfig, "command" | "args" | "name">): AcpToolBrand {
+	if (isAntigravityAcpCommand(tool.command)) return "antigravity";
 	const haystack = [tool.command, ...tool.args, tool.name].join(" ").toLowerCase();
 	for (const [brand, keywords] of BRAND_KEYWORDS) {
 		if (keywords.some((keyword) => haystack.includes(keyword))) return brand;

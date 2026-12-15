@@ -14,6 +14,7 @@ import { SettingsSection } from "./SettingsStorageTab";
 import { ChatLineHeightRow, DirtyMarker, SettingRow, SettingSwitchRow } from "./SettingRows";
 import { BrandingSection } from "./BrandingSection";
 import { ModuleVisibilitySection } from "./ModuleVisibilitySection";
+import { ChatLayoutSettings } from "./ChatLayoutSettings";
 import { ComposerFeaturesSection } from "./ComposerFeaturesSection";
 import { CustomThemeSection } from "./CustomThemeSection";
 import { WallpaperEngineSection } from "./WallpaperEngineSection";
@@ -478,68 +479,8 @@ export const AppearanceTab = memo(function AppearanceTab(props: AppearanceTabPro
 				)}
 			</SettingsSection>
 
-			{/* 聊天排版 */}
-			<SettingsSection id="settings-section-appearance-chat-layout" title={t("settings.sectionChatLayout")}>
-				<SettingRow anchor="appearance-content-width" title={<span>{t("settings.contentWidthPct")}</span>} description={t("settings.contentWidthPctDesc")}>
-					<div className="flex w-full items-center gap-2">
-						<input type="range" min="60" max="100" step="1" value={draft.chatContentWidthPct} onChange={(event) => updateDraft({ chatContentWidthPct: parseInt(event.target.value) })} className="min-w-0 flex-1 accent-[var(--color-accent)]" aria-label={t("settings.contentWidthPct")} />
-						<span className="min-w-8 shrink-0 text-right font-brand text-sm text-muted-foreground tabular-nums">{draft.chatContentWidthPct}%</span>
-					</div>
-				</SettingRow>
-				{/* 会话状态（待办/修改文件/子代理）显示位置：右侧边栏下半区 / 输入框上方，二选一 */}
-				<SettingRow
-					anchor="appearance-session-status-placement"
-					title={
-						<>
-							<span>{t("settings.sessionStatusPlacement")}</span>
-							<DirtyMarker dirty={isDirty("sessionStatusPlacement")} label={t("settings.sessionStatusPlacement")} />
-						</>
-					}
-					description={t("settings.sessionStatusPlacementDesc")}
-				>
-					<Select value={draft.sessionStatusPlacement} onValueChange={(value) => updateDraft({ sessionStatusPlacement: value as AppSettings["sessionStatusPlacement"] })}>
-						<SelectTrigger className="w-40">
-							<SelectValue />
-						</SelectTrigger>
-						<SelectContent>
-							<SelectItem value="sidebar">{t("settings.sessionStatusPlacementSidebar")}</SelectItem>
-							<SelectItem value="composer">{t("settings.sessionStatusPlacementComposer")}</SelectItem>
-						</SelectContent>
-					</Select>
-				</SettingRow>
-				{/* 发送后回底：默认开启（历史行为），关掉后上翻读历史时发送不会被拽回底部 */}
-				<SettingSwitchRow
-					anchor="appearance-scroll-on-send"
-					title={t("settings.scrollToLatestOnSend")}
-					description={t("settings.scrollToLatestOnSendDesc")}
-					checked={draft.scrollToLatestOnSend !== false}
-					dirty={isDirty("scrollToLatestOnSend")}
-					dirtyLabel={t("settings.scrollToLatestOnSend")}
-					onChange={(checked) => updateDraft({ scrollToLatestOnSend: checked })}
-				/>
-				{/* 侧栏分组标题栏冻结：开启后「聊天」「项目」标题在列表滚动时粘在顶部；默认关闭 = 历史行为 */}
-				<SettingSwitchRow
-					anchor="appearance-sidebar-sticky-group-headers"
-					title={t("settings.sidebarStickyGroupHeaders")}
-					description={t("settings.sidebarStickyGroupHeadersDesc")}
-					checked={draft.sidebarStickyGroupHeaders === true}
-					dirty={isDirty("sidebarStickyGroupHeaders")}
-					dirtyLabel={t("settings.sidebarStickyGroupHeaders")}
-					onChange={(checked) => updateDraft({ sidebarStickyGroupHeaders: checked })}
-				/>
-				{/* 会话内代码块换行：默认关闭 = 长行横滚（历史观感）；开启后长行在块内折行 */}
-				<SettingSwitchRow
-					anchor="appearance-code-block-wrap"
-					title={t("settings.codeBlockWordWrap")}
-					description={t("settings.codeBlockWordWrapDesc")}
-					checked={draft.codeBlockWordWrap === true}
-					dirty={isDirty("codeBlockWordWrap")}
-					dirtyLabel={t("settings.codeBlockWordWrap")}
-					onChange={(checked) => updateDraft({ codeBlockWordWrap: checked })}
-				/>
-				{/* 减弱动效：应用内开关，不依赖系统偏好上报（Electron 在部分平台不会把 macOS「减弱动态效果」传给 renderer） */}
-				<SettingSwitchRow anchor="appearance-reduce-motion" title={t("settings.reduceMotion")} description={t("settings.reduceMotionDesc")} checked={draft.reduceMotion === true} dirty={isDirty("reduceMotion")} dirtyLabel={t("settings.reduceMotion")} onChange={(checked) => updateDraft({ reduceMotion: checked })} />
-			</SettingsSection>
+			{/* 聊天排版（内容宽度 / 侧栏行为 / 代码块换行）：独立组件，避免本文件继续变长 */}
+			<ChatLayoutSettings draft={draft} updateDraft={updateDraft} isDirty={isDirty} />
 
 			{/* 窗口样式 */}
 			<SettingsSection id="settings-section-appearance-window-style" title={t("settings.sectionWindowStyle")}>
@@ -579,7 +520,7 @@ export const AppearanceTab = memo(function AppearanceTab(props: AppearanceTabPro
 const AppearanceStylePicker = memo(function AppearanceStylePicker(props: { value: AppStyleId; onPick: (id: AppStyleId) => void }) {
 	const { value, onPick } = props;
 	return (
-		<div className="grid w-full grid-cols-2 gap-2 md:grid-cols-4" role="radiogroup" aria-label={t("settings.appearanceStyle")}>
+		<div className="grid w-full grid-cols-[repeat(auto-fill,minmax(280px,1fr))] gap-2" role="radiogroup" aria-label={t("settings.appearanceStyle")}>
 			{STYLE_PRESETS.map((preset) => {
 				const selected = preset.id === value;
 				const isTerminal = preset.id === "terminal";
@@ -591,7 +532,10 @@ const AppearanceStylePicker = memo(function AppearanceStylePicker(props: { value
 						aria-checked={selected}
 						title={t(preset.descKey)}
 						onClick={() => onPick(preset.id)}
-						className={cn("group relative flex flex-col gap-1.5 rounded-lg border p-2 text-left transition-colors duration-fast", selected ? "border-[var(--color-accent)] bg-[var(--color-accent-soft)]" : "border-border-subtle bg-bg-panel hover:border-border-default")}
+						className={cn(
+							"group relative flex flex-col gap-1.5 rounded-lg border p-2 text-left transition-[color,background-color,border-color,transform] duration-fast ease-out-quint active:scale-[0.99]",
+							selected ? "border-[var(--color-accent)] bg-[var(--color-accent-soft)]" : "border-border-subtle bg-bg-panel hover:border-border-default",
+						)}
 					>
 						<span className={cn("flex h-12 w-full flex-col justify-center gap-1 overflow-hidden border border-border-subtle bg-bg-page px-2", isTerminal ? "rounded-none" : "rounded-sm")} aria-hidden="true">
 							{isTerminal ? (
@@ -630,8 +574,9 @@ const AppearanceStylePicker = memo(function AppearanceStylePicker(props: { value
  */
 const AppearancePalettePicker = memo(function AppearancePalettePicker(props: { value: AppPaletteId; onPick: (id: AppPaletteId) => void }) {
 	const { value, onPick } = props;
+	// 列宽用 auto-fill/minmax(200px)：卡片窄一些（宽窗一排能放下全部预设），而不是把每张卡拉满整行。
 	return (
-		<div className="grid w-full grid-cols-2 gap-2 md:grid-cols-3 lg:grid-cols-4" role="radiogroup" aria-label={t("settings.appearancePalette")}>
+		<div className="grid w-full grid-cols-[repeat(auto-fill,minmax(200px,1fr))] gap-2" role="radiogroup" aria-label={t("settings.appearancePalette")}>
 			{PALETTE_PRESETS.filter((preset) => preset.id !== "custom" || preset.id === value).map((preset) => {
 				const selected = preset.id === value;
 				const surface = preset.previewSurfaces;
@@ -643,10 +588,13 @@ const AppearancePalettePicker = memo(function AppearancePalettePicker(props: { v
 						aria-checked={selected}
 						title={t(preset.descKey)}
 						onClick={() => onPick(preset.id)}
-						className={cn("group relative flex flex-col gap-1.5 rounded-lg border p-2 text-left transition-colors duration-fast", selected ? "border-[var(--color-accent)] bg-[var(--color-accent-soft)]" : "border-border-subtle bg-bg-panel hover:border-border-default")}
+						className={cn(
+							"group relative flex flex-col gap-1.5 rounded-lg border p-2 text-left transition-[color,background-color,border-color,transform] duration-fast ease-out-quint active:scale-[0.99]",
+							selected ? "border-[var(--color-accent)] bg-[var(--color-accent-soft)]" : "border-border-subtle bg-bg-panel hover:border-border-default",
+						)}
 					>
 						{/* 色板迷你预览：左=侧栏，右=应用区（边框线/主色/面板块） */}
-						<span className="flex h-12 w-full overflow-hidden rounded-sm border border-border-subtle" style={{ background: surface.background }} aria-hidden="true">
+						<span className="flex h-10 w-full overflow-hidden rounded-sm border border-border-subtle" style={{ background: surface.background }} aria-hidden="true">
 							<span className="h-full w-[32%] border-r border-border-subtle" style={{ background: surface.sidebar }} />
 							<span className="flex-1 p-1.5">
 								<span className="mb-1 block h-1.5 w-3/4 rounded-sm" style={{ background: surface.border }} />

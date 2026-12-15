@@ -13,6 +13,7 @@ const path = require("node:path");
 const asar = require("@electron/asar");
 const { dirSize, replaceFileWithRetry, rmDir } = require("./after-pack-file-utils");
 const { assertLinuxNativeBaseline, assertNodePtyRuntimeArtifact, cleanNodePtyCompileTimeDirectories } = require("./after-pack-node-pty");
+const { verifyPackagedGoSidecars } = require("./go-sidecars");
 const { patchSharpIndexCjs } = require("./patch-sharp-index");
 
 /** 要保留的语言包列表（小写，无 .pak 后缀） */
@@ -56,13 +57,13 @@ function readUnpackedPatterns(asarPath) {
  * `app.asar.tmp.unpacked`（上万文件）。便携 NSIS 启动先解压这堆，表现为
  * 「后台有进程、没有窗口」。
  *
- * 只保留原生后缀 + utilityProcess 入口文件名。
+ * 只保留原生后缀 + utilityProcess 入口与 runner preload 文件名。
  */
 // ELF 共享库经常使用带 ABI 版本的文件名，例如 libvips-cpp.so.8.18.3。
 // 仅匹配 `.so` 会让 afterPack 重打包时把它们重新塞回 app.asar。
 const NATIVE_UNPACK_SUFFIXES = new Set([".node", ".dll", ".exe", ".wasm", ".dylib"]);
 const ELF_SHARED_LIBRARY_PATTERN = /\.so(?:\.\d+)*$/i;
-const ALWAYS_UNPACK_BASENAMES = new Set(["hostentry.js"]);
+const ALWAYS_UNPACK_BASENAMES = new Set(["hostentry.js", "runnerconsolepreload.js"]);
 
 function unpackGlobFromFiles(files) {
 	const patterns = new Set();
@@ -158,6 +159,7 @@ exports.default = async function (context) {
 
 	// 本次打包的目标平台（交叉打包下与构建机不同），供 node-pty prebuild 过滤使用。
 	const CURRENT_PLATFORM = resolveTargetPlatform(context);
+	if (process.env.PIDECK_RELEASE_BUILD === "1") verifyPackagedGoSidecars(resourcesDir, CURRENT_PLATFORM);
 
 	// ====================================
 	// 1. Locale 精简
@@ -197,13 +199,10 @@ exports.default = async function (context) {
 	// ====================================
 	// 2. 根目录 Electron 基础设施清理
 	//    LICENSES.chromium.html 是 Chromium 全部开源协议文本，
-	//    对最终用户无实际用途（15MB）。chrome_*.pak 是 Chrome 的 UI 资源，
-	//    Electron 桌面应用不使用浏览器 UI，可安全删除。
+	//    对最终用户无实际用途（15MB）。
 	// ====================================
 	const rootCleanups = [
 		{ path: "LICENSES.chromium.html", desc: "Chromium 开源许可证大全" },
-		{ path: "chrome_100_percent.pak", desc: "Chrome 常规 DPI UI 资源" },
-		{ path: "chrome_200_percent.pak", desc: "Chrome 高DPI UI 资源" },
 		// DirectX Shader Compiler：Chromium 给 WebGPU/Dawn 用。PiDeck 不跑 WebGPU 页面，
 		// 删掉不影响 Chromium 常规渲染（ANGLE / d3dcompiler_47 / vulkan-1 / ffmpeg 必须留）。
 		{ path: "dxcompiler.dll", desc: "DirectX Shader Compiler（WebGPU，本应用不用）" },
@@ -212,6 +211,11 @@ exports.default = async function (context) {
 		{ path: "vk_swiftshader.dll", desc: "Vulkan 软件光栅器" },
 		{ path: "vk_swiftshader_icd.json", desc: "SwiftShader ICD 清单" },
 	];
+
+	// Windows 上 Chromium 启动时会按显示缩放加载 Electron 自带的对应资源包（#661）。
+	if (!CURRENT_PLATFORM.startsWith("win32-")) {
+		rootCleanups.push({ path: "chrome_100_percent.pak", desc: "Chrome 常规 DPI UI 资源" }, { path: "chrome_200_percent.pak", desc: "Chrome 高DPI UI 资源" });
+	}
 
 	for (const { path: filename, desc } of rootCleanups) {
 		const fullPath = path.join(appOutDir, filename);

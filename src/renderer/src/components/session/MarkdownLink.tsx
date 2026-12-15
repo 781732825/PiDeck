@@ -1,12 +1,19 @@
-import { useState } from "react";
+import { useContext, useState } from "react";
 import type React from "react";
 import { isLocalPathRef, remarkLinkifyPaths } from "./MarkdownLinkCore";
-import { useFileLinkContext, useFilePathExists } from "./FileLinkBase";
+import { anchorIdFromHref } from "./markdownHeadingAnchors";
+import { scrollToMarkdownAnchor } from "../../utils/markdownAnchorScroll";
+import { useFileLinkContext, useFilePathExists, useRemoteFileLinkTarget } from "./FileLinkBase";
 import { extractFileLinkLocation, relativeFilePathWithinRoot, resolveFileLinkPath } from "../../utils/filePathLinks";
 import { getRendererHomeDir } from "../../utils/rendererHomeDir";
 import { isExecutableLikePath } from "../../utils/externalPathAccessPolicy";
 import { useExternalPathOpenGate } from "../../hooks/useExternalPathOpenGate";
+import { normalizeBrowserWebLink } from "../../../../shared/browserWebLink";
+import { MAX_BROWSER_HTML_PREVIEW_BYTES } from "../../../../shared/htmlPreview";
+import { fileLoadErrorMessage } from "../app/fileLoadErrorMessage";
+import { openBrowserHtml } from "../../utils/openBrowserHtml";
 import type { ProjectFileAccessScope } from "../../../../shared/types";
+import { BrowserLinkContext } from "../app/BrowserLinkContext";
 import { t } from "../../i18n";
 import { showNotice } from "../../utils/notice";
 // 剪贴板工具必须取 utils 而非 notice-toast：notice-toast 经 MarkdownStream 依赖本文件，
@@ -40,6 +47,8 @@ export function MarkdownLink(
 ) {
 	const { onOpenExternal, onOpenFile, children, className, title, ...anchorProps } = props;
 	const [menu, setMenu] = useState<{ x: number; y: number } | undefined>(undefined);
+	const openInBrowser = useContext(BrowserLinkContext);
+	const webLink = openInBrowser && normalizeBrowserWebLink(props.href);
 	// remarkLinkifyPaths 生成的文件路径链接走 file:// 协议，与普通外链区分展示；
 	// 无协议 href（[text](path) 形式）也是本地路径引用，同样走 onOpenFile
 	const isFileLink = props.href?.startsWith("file://") ?? false;
@@ -53,6 +62,9 @@ export function MarkdownLink(
 	const pathExists = useFilePathExists(fileLinkPath);
 	// 右键菜单用：与存在性校验/点击打开同一份基准解析，保证三个入口拿到同一绝对路径
 	const { baseDir, projectRoot, scope, sessionId } = useFileLinkContext();
+	// 远端（SSH）项目：本机没有这个文件，系统动作（默认应用 / 资源管理器）无从下手，
+	// 只能是项目内身份 + 远端主机上的绝对路径。具体分流见下面的 menu 条件。
+	const remoteTarget = useRemoteFileLinkTarget(fileLinkPath);
 	// 项目外路径的系统动作（默认应用 / 文件管理器）也要过安全等级门：门实例挂在链接自身上
 	//（右键菜单本来就是本组件的局部 UI 状态），与 App 侧左键那份共用同一套判定函数，
 	// 同时只可能有一个处于 pending，因此不会出现两扇确认窗。
@@ -63,13 +75,27 @@ export function MarkdownLink(
 	// 这里同样带家目录（issue #426）：菜单里的「复制绝对路径 / 在资源管理器打开」必须拿到真绝对路径。
 	const externalPath = resolvedPath === null && fileLinkPath !== undefined ? resolveFileLinkPath(fileLinkPath, baseDir, undefined, getRendererHomeDir()) : null;
 	const menuPath = resolvedPath ?? externalPath;
+	const htmlFileName = menuPath?.split(/[/\\]/).pop();
+	const canOpenHtmlInBrowser = openInBrowser && htmlFileName && /\.html?$/i.test(htmlFileName);
 	// 「用系统默认方式打开」= shell.openPath：项目内是用户自己的工程文件，直接给；
 	// 项目外要对可执行/脚本后缀收回入口（对这些后缀等于执行代码），其余后缀仍可经等级门打开。
-	const canOpenWithDefaultApp = resolvedPath !== null || (externalPath !== null && !isExecutableLikePath(externalPath));
-	const relativePath = resolvedPath && projectRoot ? relativeFilePathWithinRoot(resolvedPath, projectRoot) : null;
+	// 远端项目：文件在远端主机上，本机没有任何应用能打开它——不提供这一项。
+	const canOpenWithDefaultApp = remoteTarget === null && (resolvedPath !== null || (externalPath !== null && !isExecutableLikePath(externalPath)));
+	// 「在资源管理器中打开」同理：本机文件管理器定位不到远端主机上的目录。
+	const canRevealInExplorer = remoteTarget === null;
+	const relativePath = remoteTarget !== null ? remoteTarget.relativePath : resolvedPath && projectRoot ? relativeFilePathWithinRoot(resolvedPath, projectRoot) : null;
+	// 页内锚点（README 目录 `[架构](#架构)`）：id 由 markdownHeadingAnchors 写进标题，
+	// 这里只负责滚动定位；非页内锚点（外链 / 本地路径）仍走下面原有分支。
+	const anchorId = anchorIdFromHref(props.href);
 	const handleClick = (e: React.MouseEvent<HTMLAnchorElement>) => {
 		e.preventDefault();
 		if (!props.href) return;
+		// 文档内跳转优先：`#` 锚点既不是外链也不是本地路径，交给滚动定位（目标暂未挂载时
+		// 由 scrollToMarkdownAnchor 自己按帧重试）
+		if (anchorId !== null) {
+			scrollToMarkdownAnchor(e.currentTarget, anchorId);
+			return;
+		}
 
 		// 处理文件路径链接（file:// 协议 + 无协议的本地路径引用）
 		if (isFileLink || isLocalRef) {
@@ -78,7 +104,8 @@ export function MarkdownLink(
 			// 不加修饰键时行为完全不变（文本进内置编辑器，保留行号定位与只读 diff）。
 			// openWithDefaultApp 定义在下方：点击发生在渲染之后，闭包取值时已初始化。
 			// 解析不出路径（空 href / 项目外）时退回默认左键行为，避免「点了没反应」。
-			if ((e.ctrlKey || e.metaKey) && resolvedPath) {
+			// 远端 target 没有本机文件：修饰键的「系统默认应用」不成立，一律走中间欄打开。
+			if ((e.ctrlKey || e.metaKey) && resolvedPath && remoteTarget === null) {
 				openWithDefaultApp();
 				return;
 			}
@@ -93,7 +120,7 @@ export function MarkdownLink(
 		}
 	};
 	const handleContextMenu = (e: React.MouseEvent<HTMLAnchorElement>) => {
-		if (!menuPath) return;
+		if (!menuPath && !webLink) return;
 		e.preventDefault();
 		setMenu({ x: e.clientX, y: e.clientY });
 	};
@@ -105,6 +132,21 @@ export function MarkdownLink(
 			undefined,
 			"error",
 		);
+	const openHtmlLink = () => {
+		const target = remoteTarget ?? menuPath;
+		if (!openInBrowser || !htmlFileName || !target) return;
+		const readAndOpen = () => {
+			void desktopApi.files
+				.readContent(target, MAX_BROWSER_HTML_PREVIEW_BYTES, !remoteTarget && resolvedPath ? scope : undefined)
+				.then((html) => openBrowserHtml(htmlFileName, html, openInBrowser))
+				.catch((error: unknown) => showOpenFailure(fileLoadErrorMessage(error)));
+		};
+		if (remoteTarget || resolvedPath) {
+			readAndOpen();
+		} else if (externalPath) {
+			void requestExternalPathOpen({ path: externalPath, sessionId, cwd: baseDir, projectRoot, proceed: readAndOpen });
+		}
+	};
 	// 「在资源管理器打开」：stat 分流——目录直接打开该目录（shell.openPath），
 	// 文件定位到父目录并选中（showInFolder）；不存在时与左键点击同一份提示。
 	// targetScope 有形（项目内）时用项目边界，无（项目外）时走主进程的通用入口。
@@ -188,14 +230,14 @@ export function MarkdownLink(
 				// 避免皮肤改 --color-md-link 时把文件链接一起改掉。
 				data-md-file-link={isFileLink || isLocalRef ? "" : undefined}
 				onClick={handleClick}
-				onContextMenu={isFileLink || isLocalRef ? handleContextMenu : undefined}
+				onContextMenu={isFileLink || isLocalRef || webLink ? handleContextMenu : undefined}
 				// 文件链接 hover 展示解码后的完整路径 + 修饰键提示（右键菜单之外的快路径）；
-				// 普通链接不传 title，保留 markdown 自带 title 语法的原行为
-				title={isFileLink ? `${fileLinkPath}\n${t("fileLink.modifierOpenHint", { modifier: FILE_LINK_MODIFIER })}` : title}
+				// 远端 target 没有可用的系统打开手势，不展示修饰键提示，只给远端绝对路径。
+				title={isFileLink ? (remoteTarget === null ? `${fileLinkPath}\n${t("fileLink.modifierOpenHint", { modifier: FILE_LINK_MODIFIER })}` : fileLinkPath) : title}
 			>
 				{children}
 			</a>
-			{menu && menuPath && (
+			{menu && (menuPath || webLink) && (
 				<DropdownMenu
 					open
 					onOpenChange={(open) => {
@@ -220,21 +262,28 @@ export function MarkdownLink(
 						}}
 					/>
 					<DropdownMenuContent align="start" side="bottom" className="min-w-40" onCloseAutoFocus={(e) => e.preventDefault()}>
-						{/* 顺序与文件抽屉右键菜单同序：默认打开 → 定位 → 复制，主操作在首位。
+						{(webLink || canOpenHtmlInBrowser) && <DropdownMenuItem onSelect={webLink ? () => openInBrowser?.(webLink) : openHtmlLink}>{t("browser.openLinkInBrowser")}</DropdownMenuItem>}
+						{menuPath && (
+							<>
+								{/* 顺序与文件抽屉右键菜单同序：默认打开 → 定位 → 复制，主操作在首位。
 						    项目外路径的系统动作同样提供，但都经 requestExternalPathOpen 过一遍安全等级门；
 						    可执行/脚本后缀对项目外不提供「默认方式打开」（shell.openPath 等于执行代码）。 */}
-						{canOpenWithDefaultApp && (
-							<DropdownMenuItem onSelect={openWithDefaultApp}>
-								{t("menu.defaultOpen")}
-								{/* 与左键修饰键同一常量，避免两处平台文案漂移 */}
-								<DropdownMenuShortcut>{t("fileLink.modifierClickShortcut", { modifier: FILE_LINK_MODIFIER })}</DropdownMenuShortcut>
-							</DropdownMenuItem>
+								{canOpenWithDefaultApp && (
+									<DropdownMenuItem onSelect={openWithDefaultApp}>
+										{t("menu.defaultOpen")}
+										{/* 与左键修饰键同一常量，避免两处平台文案漂移 */}
+										<DropdownMenuShortcut>{t("fileLink.modifierClickShortcut", { modifier: FILE_LINK_MODIFIER })}</DropdownMenuShortcut>
+									</DropdownMenuItem>
+								)}
+								<DropdownMenuItem onSelect={openInExplorer} disabled={!canRevealInExplorer}>
+									{t("fileLink.openInExplorer")}
+								</DropdownMenuItem>
+								<DropdownMenuItem onSelect={copyRelativePath} disabled={!relativePath}>
+									{t("fileLink.copyRelativePath")}
+								</DropdownMenuItem>
+								<DropdownMenuItem onSelect={copyAbsolutePath}>{t("fileLink.copyAbsolutePath")}</DropdownMenuItem>
+							</>
 						)}
-						<DropdownMenuItem onSelect={openInExplorer}>{t("fileLink.openInExplorer")}</DropdownMenuItem>
-						<DropdownMenuItem onSelect={copyRelativePath} disabled={!relativePath}>
-							{t("fileLink.copyRelativePath")}
-						</DropdownMenuItem>
-						<DropdownMenuItem onSelect={copyAbsolutePath}>{t("fileLink.copyAbsolutePath")}</DropdownMenuItem>
 					</DropdownMenuContent>
 				</DropdownMenu>
 			)}

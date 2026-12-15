@@ -1,6 +1,7 @@
 import type { SettingsTabId } from "../atoms";
 import type { TranslationKey } from "../i18n";
 import { SETTINGS_SECTION_ANCHORS } from "./settingsSectionAnchors";
+import { SIDEBAR_FIELD_ANCHORS } from "./settingsFieldAnchorsSidebar";
 
 /**
  * 设置项级锚点清单 —— 命令面板（Ctrl+P）的「搜到某个**具体设置项**就跳过去」。
@@ -242,12 +243,6 @@ const SETTINGS_ROW_ANCHORS = [
 		keywords: ["减弱动效", "降低动画", "动画", "过渡", "扫光", "卡顿", "省电", "reduce motion", "animation", "motion", "performance"],
 	},
 	{
-		tab: "appearance",
-		slug: "appearance-sidebar-sticky-group-headers",
-		labelKey: "settings.sidebarStickyGroupHeaders",
-		keywords: ["侧栏", "分组标题", "冻结", "置顶", "吸附", "标题栏", "sticky", "freeze", "pin"],
-	},
-	{
 		tab: "common",
 		slug: "common-auto-session-title",
 		labelKey: "settings.autoSessionTitle",
@@ -273,9 +268,9 @@ const SETTINGS_ROW_ANCHORS = [
 	},
 	{
 		tab: "common",
-		slug: "common-process-group-display",
-		labelKey: "settings.processGroupDisplay",
-		keywords: ["过程组", "分组显示", "process group", "平铺", "实验特性"],
+		slug: "common-expand-latest-process-group",
+		labelKey: "settings.expandLatestProcessGroup",
+		keywords: ["过程组", "自动展开", "最新过程组", "分组显示", "process group", "auto expand"],
 	},
 	{
 		tab: "common",
@@ -586,7 +581,7 @@ const SETTINGS_ROW_ANCHORS = [
  * 下面的 SettingsFieldAnchorSlug 要靠它推导出 slug 的字面量联合，标注成宽类型会把它
  * 退化成 string，深链的编译期校验随之失效。
  */
-export const SETTINGS_FIELD_ANCHORS = [...SETTINGS_ROW_ANCHORS, ...SETTINGS_SECTION_ANCHORS] as const satisfies readonly SettingsFieldAnchor[];
+export const SETTINGS_FIELD_ANCHORS = [...SETTINGS_ROW_ANCHORS, ...SIDEBAR_FIELD_ANCHORS, ...SETTINGS_SECTION_ANCHORS] as const satisfies readonly SettingsFieldAnchor[];
 
 /**
  * 全部锚点 slug 的字面量联合。

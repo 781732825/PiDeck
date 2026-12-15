@@ -41,6 +41,18 @@ function runtimeEvent(sessionId, agentId, generation, sourceChannel, payload, ki
 	};
 }
 
+test("activation handoff keeps synthetic starting until the bound runtime publishes status", () => {
+	const store = createStore();
+	store.set(atoms.replaceProjectSessionsAtom, { projectId: "project-a", sessions: [session("session-a", "project-a")] });
+	store.set(atoms.applySessionRuntimeEventAtom, runtimeEvent("session-a", "", 0, "agents:state", { status: "starting" }));
+	store.set(atoms.applySessionRuntimeEventAtom, runtimeEvent("session-a", "agent-a", 1, "agents:runtime-state", { state: { modelName: "Model A" } }));
+	assert.equal(store.get(atoms.sessionRuntimeByIdAtom)["session-a"].status, "starting");
+	store.set(atoms.applySessionRuntimeEventAtom, runtimeEvent("session-a", "agent-a", 1, "agents:message", { messages: [] }));
+	assert.equal(store.get(atoms.sessionRuntimeByIdAtom)["session-a"].status, "starting");
+	store.set(atoms.applySessionRuntimeEventAtom, runtimeEvent("session-a", "agent-a", 1, "agents:state", { status: "idle" }));
+	assert.equal(store.get(atoms.sessionRuntimeByIdAtom)["session-a"].status, "idle");
+});
+
 test("agent inventory is a read-only projection of canonical Session runtimes", () => {
 	const store = createStore();
 	store.set(atoms.replaceProjectSessionsAtom, {
@@ -333,14 +345,28 @@ test("激活窗口合成 starting 事件（agentId 空占位）能推进发送�
 	});
 	// 审计发现 A：coordinator bind() 之前 emitSessionRuntimeEvent 丢弃一切状态事件，
 	// 主进程在激活 IPC 入口发 session 级合成 starting（agentId=""、代数取 bind 前值）。
-	store.set(atoms.applySessionRuntimeEventAtom, runtimeEvent("deck-act-1", "", 0, "agents:state", { status: "starting" }));
+	store.set(
+		atoms.applySessionRuntimeEventAtom,
+		runtimeEvent("deck-act-1", "", 0, "agents:state", {
+			status: "starting",
+			activity: { phase: "activating", totalStartedAt: 10, phaseStartedAt: 10 },
+		}),
+	);
 	let runtimeEntry = store.get(atoms.sessionRuntimeByIdAtom)["deck-act-1"];
 	assert.equal(runtimeEntry.status, "starting", "合成事件必须立即可见（加载动画数据源）");
+	assert.deepEqual({ ...runtimeEntry.activity }, { phase: "activating", totalStartedAt: 10, phaseStartedAt: 10 });
 
 	// 激活进行中发送：activating 的发送态必须被 starting 推进到 sending（首回合卡 activating 修复）
 	store.set(atoms.setSessionSendStateAtom, { sessionId: "deck-act-1", state: { status: "activating", requestId: "req-1" } });
-	store.set(atoms.applySessionRuntimeEventAtom, runtimeEvent("deck-act-1", "", 0, "agents:state", { status: "starting" }));
+	store.set(
+		atoms.applySessionRuntimeEventAtom,
+		runtimeEvent("deck-act-1", "", 0, "agents:state", {
+			status: "starting",
+			activity: { phase: "initializing", totalStartedAt: 10, phaseStartedAt: 25 },
+		}),
+	);
 	assert.equal(store.get(atoms.sessionSendStateByIdAtom)["deck-act-1"].status, "sending");
+	assert.deepEqual({ ...store.get(atoms.sessionRuntimeByIdAtom)["deck-act-1"].activity }, { phase: "initializing", totalStartedAt: 10, phaseStartedAt: 25 });
 
 	// 激活完成：真实 agent 的同代 agents:state 事件不被空 agentId 挡住，deckSessionId/backend 落地
 	store.set(atoms.applySessionRuntimeEventAtom, runtimeEvent("deck-act-1", "agent-real", 1, "agents:state", { id: "agent-real", projectId: "project-a", cwd: "C:/project-a", title: "ACP 激活", status: "idle", createdAt: 2, deckSessionId: "deck-act-1", backend: "acp" }));
@@ -349,6 +375,34 @@ test("激活窗口合成 starting 事件（agentId 空占位）能推进发送�
 	assert.equal(runtimeEntry.status, "idle");
 	assert.equal(runtimeEntry.deckSessionId, "deck-act-1", "侧栏 ACP 配对身份必须随激活完成立即落地");
 	assert.equal(runtimeEntry.backend, "acp");
+	assert.equal(runtimeEntry.activity, undefined, "激活绑定完成后不得保留旧启动计时");
+});
+
+test("同状态内 phase/计时变化必须更新，相同活动快照保持引用，空闲或无阶段必须清理", () => {
+	const store = createStore();
+	store.set(atoms.replaceProjectSessionsAtom, { projectId: "project-a", sessions: [session("stage-session", "project-a")] });
+	store.set(atoms.replaceSessionRuntimesAtom, [{ ...runtime("stage-session", "stage-agent", "project-a", 1, "running"), activity: { phase: "processing_request", totalStartedAt: 10, phaseStartedAt: 10 } }]);
+	const readRuntime = () => store.get(atoms.sessionRuntimeByIdAtom)["stage-session"];
+	const push = (status, activity) => store.set(atoms.applySessionRuntimeEventAtom, runtimeEvent("stage-session", "stage-agent", 1, "agents:state", { status, activity }));
+
+	push("running", { phase: "waiting_response", totalStartedAt: 10, phaseStartedAt: 30 });
+	assert.deepEqual({ ...readRuntime().activity }, { phase: "waiting_response", totalStartedAt: 10, phaseStartedAt: 30 });
+	const waiting = readRuntime();
+	push("running", { phase: "waiting_response", totalStartedAt: 10, phaseStartedAt: 30 });
+	assert.equal(readRuntime(), waiting, "重复活动快照不能触发时间线重绘");
+
+	push("running", { phase: "waiting_response", totalStartedAt: 50, phaseStartedAt: 50 });
+	assert.equal(readRuntime().activity.totalStartedAt, 50, "新请求即使同阶段也必须重置计时");
+	push("idle", { phase: "waiting_response", totalStartedAt: 50, phaseStartedAt: 50 });
+	assert.equal(readRuntime().activity, undefined, "空闲状态不能保留活动阶段");
+	push("running", { phase: "thinking", totalStartedAt: 80, phaseStartedAt: 90 });
+	push("running", undefined);
+	assert.equal(readRuntime().activity, undefined, "完整状态快照缺阶段时清除旧值");
+	push("running", { phase: "not-a-phase", totalStartedAt: 80, phaseStartedAt: 90 });
+	assert.equal(readRuntime().activity, undefined, "拒绝未知阶段");
+	push("running", { phase: "thinking", totalStartedAt: 80, phaseStartedAt: 90 });
+	store.set(atoms.applySessionRuntimeEventAtom, runtimeEvent("stage-session", "stage-agent", 1, "sessions:runtime-detach", null, "detach"));
+	assert.equal(readRuntime().activity, undefined, "解绑不能保留旧阶段");
 });
 
 test("runtimeUnchanged 守卫覆盖 backend/deckSessionId：仅身份字段变化不得吞写", () => {
@@ -379,4 +433,57 @@ test("合成 starting 事件不产生空 agentId 的侧栏 agent 行", () => {
 	const agents = store.get(atoms.agentsByProjectIdAtomFamily("project-a"));
 	assert.equal(agents.length, 0);
 	assert.equal(store.get(atoms.sessionRuntimeByIdAtom)["deck-act-3"].status, "starting", "加载态数据源不受影响");
+});
+
+test("目录对账：目录里已消失的会话，实际上没有运行时的条目不写回", () => {
+	// 前置边界：对账只清「确实存在」的条目，不能凭空造条目。
+	const store = createStore();
+	store.set(atoms.dropSessionRuntimesAtom, ["没有的会话"]);
+	assert.equal(Object.keys(store.get(atoms.sessionRuntimeByIdAtom)).length, 0);
+});
+
+test("dropSessionRuntimesAtom 收敛已删会话残留的运行态与运行时 UI", () => {
+	// 现场（用户反馈）：删掉父会话后，它开出的关联子会话「自己并列在左侧」，右键删除毫无反应、
+	// 「关闭 Agent」只回「会话已不存在，请刷新会话列表」，而刷新也消不掉。
+	// 幽灵行的判据：目录记录已无、运行时表还在（渲染层据此画行，但删除项解析不到记录）。
+	// 主进程 detach 正常收敛；这一层是「事件丢了 / 静默拉取先到」时刷新也能修好的兜底。
+	const store = createStore();
+	store.set(atoms.replaceProjectSessionsAtom, { projectId: "project-a", sessions: [session("keep", "project-a"), session("ghost", "project-a")] });
+	store.set(atoms.replaceSessionRuntimesAtom, [runtime("keep", "agent-keep", "project-a"), runtime("ghost", "agent-ghost", "project-a")]);
+	// 幽灵会话挂着一条运行时 UI（审批/提问在等回答）：不收掉会一直亮着待答徽标。
+	store.set(atoms.applySessionRuntimeEventAtom, runtimeEvent("ghost", "agent-ghost", 1, "agents:ui-request", { method: "select", requestId: "req-ghost", title: "pick", options: ["A"] }));
+	assert.ok(store.get(atoms.sessionRuntimeUiByIdAtom).ghost, "前置：幽灵会话有运行时 UI");
+
+	store.set(atoms.dropSessionRuntimesAtom, ["ghost"]);
+
+	assert.equal(store.get(atoms.sessionRuntimeByIdAtom).ghost, undefined, "已消失会话的运行态必须收敛");
+	assert.equal(store.get(atoms.sessionRuntimeUiByIdAtom).ghost, undefined, "运行时 UI 一并收敛");
+	assert.ok(store.get(atoms.sessionRuntimeByIdAtom).keep, "别的会话不受影响");
+	// 沙箱 realm 的数组与本进程不是同一个构造器：展开成本 realm 的普通数组再比较。
+	assert.deepEqual(
+		[...store.get(atoms.agentInventoryAtom)].map((agent) => agent.id),
+		["agent-keep"],
+		"侧栏 agent 清单只剩真实存在的会话",
+	);
+});
+
+test("agent 清单不把「已归并的旧会话 ID」当成独立一行（同一会话两行的根因）", () => {
+	// 现场（用户反馈）：关联子会话在父会话下面嵌套显示一个，父会话同级又显示一个。
+	// 判据：运行时表里残留了 catalog 已吸收的旧 ID（mergedSessionIds），它与存活 ID 指向同
+	// 一个会话文件。agent 清单按「runtime 的每个 key 一行」构建，于是同一会话被画成两行。
+	// 主进程已按 catalog 别名归一化；这里守住渲染层不再复现同一形状。
+	const store = createStore();
+	store.set(atoms.replaceProjectSessionsAtom, {
+		projectId: "project-a",
+		sessions: [{ ...session("session-alive", "project-a", "补登录页单测"), mergedSessionIds: ["session-stale"] }],
+	});
+	// 旧 ID 的运行时条目（归并发生在绑定之后，事件流仍以旧 ID 写进来）。
+	store.set(atoms.replaceSessionRuntimesAtom, [runtime("session-stale", "agent-stale", "project-a")]);
+
+	const agents = [...store.get(atoms.agentInventoryAtom)];
+	assert.deepEqual(
+		agents.map((agent) => agent.id),
+		[],
+		"旧 ID 不是现存会话，不能单独占一行 agent",
+	);
 });

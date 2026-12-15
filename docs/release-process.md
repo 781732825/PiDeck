@@ -9,7 +9,7 @@
 
 1. 核对 `README.md` / `README.en.md` 功能与安装说明仍准确。
 2. 架构级变更（如 session-first 切换）先发 pre-release 观察，再标正式版。
-3. 打正式版 tag 前，确认候选提交对应的 `CI / Linux unit tests (remote/SSH)` job 已成功（`conclusion=success`）。Windows 的 `preflight` 和核心 E2E 会跳过部分 Linux 专属行为，不能替代该门禁；Release 构建成功也不代表独立 CI 已通过。失败时先读该 job 的日志，按 `docs/ci-linux-known-failures.md` 的同版本 Node/Linux 命令复现，修复后再发布。
+3. 打正式版 tag 前，确认候选提交对应的 `CI / Linux unit tests (remote/SSH)` job 已成功（`conclusion=success`）。推送 `dev` 即可验证该提交的硬门禁，不必先合并 `main` 或打 tag。Windows 的 `preflight` 和核心 E2E 会跳过部分 Linux 专属行为，不能替代该门禁；Release 构建成功也不代表独立 CI 已通过。失败时先读该 job 的日志，按 `docs/ci-linux-known-failures.md` 的同版本 Node/Linux 命令复现，修复后再发布。
 
 ## 一键预检（npm run preflight）
 
@@ -49,6 +49,8 @@
 手工补修（历史 tag 已发但 latest 没跟上）：`gh release edit <tag> --repo ayuayue/PiDeck --title <tag> --latest`，再 `curl -sI https://github.com/ayuayue/PiDeck/releases/latest` 确认 302 到该 tag；AtomGit 侧 latest 标记由 `sync-atomgit` 按 GitHub latest 校正，补修后重跑一次 `gh workflow run sync-atomgit.yml -f tags=<tag>` 即可。
 
 发版后复核：`node scripts/probe-update-check.mjs`（联网，不属于单测）——校验仓库坐标一致、`/releases/latest` 的 tag 与 latest.yml 版本对齐、latest.yml 声明的安装包真实可下载且字节数一致、AtomGit 的 latest 与 latest.yml 同步，并打印「哪些存量客户端会被提示」的判定矩阵；任一条不成立退出码 1。
+
+Electron 客户端只接受主版本小于 2 的更新。`2.0.0` 起属于 Go 架构，`2.0.0-beta` 等 2.x 预发布也排除；自动更新在提示与下载前过滤，手动检查及发布通道切换使用同一限制。若 GitHub / AtomGit 的 latest 已指向 2.x，Electron 正常检查返回无可用更新；从 releases 列表选取预发布或切换通道时，只选择符合限制的 Electron 发布。
 
 ## Issue 自动关闭（发版合并时一次性触发）
 
@@ -109,6 +111,18 @@ npm run e2e -- e2e/release-core.spec.ts e2e/smoke.spec.ts e2e/session-bootstrap-
 时间线相关的改动（历史翻页 / 刻度跳转 / 加载更多）打包前额外过一遍 [`docs/timeline-manual-qa.md`](timeline-manual-qa.md) 的五条动作。
 
 `npm run pack`（--dir 快速验证）→ `dist:win/mac/linux`；发版前至少跑过一次目标平台完整安装包的人工 smoke，不依赖 CI 构建成功即发布。
+
+候选提交可在未打 tag 时先验证安装与签名。以下工作流只上传 Actions 制品，不创建 Release。用候选完整 SHA 固定打包 checkout：
+
+```bash
+gh workflow run build-windows.yml --ref dev -f ref=<候选SHA> -f arch=x64 -f smoke=true
+gh workflow run build-macos.yml --ref dev -f ref=<候选SHA> -f arch=both -f require_notarization=true
+gh workflow run windows-unit-tests.yml --ref dev
+```
+
+Windows 的 smoke 在一次性 runner 安装 NSIS，检查实际安装的版本、Go sidecar 和 Pi / ACP / DSH 两轮对话，并回归大会话分页。macOS 走固定 Team 的 Developer ID 和公证门禁，不以 ad-hoc 制品替代。这两项不替代人工验收、真实供应商登录或 macOS 的局域网/TCC 检查。Windows 单测以 dispatch 当时的 `dev` 为准，需核对运行的 `headSha`。
+
+Linux 的 stable 与 Dev 发布流水线均须在 `npm ci` 后、打包前按目标架构执行 `node scripts/linux-native-baseline.js rebuild --platform linux-<x64|arm64>`，在 Debian 10 基线上重建 node-pty。原生 runner 只保证架构匹配，不能保证 glibc 2.28 兼容；不得跳过成品原生模块的基线门禁。
 
 构建来源标记：本机脚本一律不注入 `PIDECK_RELEASE_BUILD`，产物因此在设置页显示「本地构建」徽章；
 发布 workflow（`release.yml` / `build-dev.yml` / `release-linux-manual.yml`）必须在其构建步骤 env 注入

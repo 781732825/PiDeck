@@ -72,6 +72,7 @@
 ## 例外八：本地 stdio MCP 记忆服务器（`pideck-agent-memory`）
 
 - 与例外六/七不同：**服务器不在主进程内**，是 `resources/agent-memory/server.mjs`（随包进 `extraResources`）由各后端以 `ELECTRON_RUN_AS_NODE=1 <electron> server.mjs` 拉起，stdin/stdout 跑 MCP 2024-11-05。挂载三处：pi 写 `~/.pi/agent/mcp.json` 的 `pideck-agent-memory` 条目；ACP 经 `AcpHandshakeDeps.mcpServers(cwd)` 填 `session/new` / `session/load` 的 `mcpServers`；DSH 未接。
+- `protocol=codex-app-server` 是外部 CLI 的原生协议入口，不接受 ACP `mcpServers` 注入；MCP 由用户自己的 Codex 配置管理，宿主不改写其全局配置，也不为此增加 pi↔PiDeck 通道。
 - 用途只有两件：读写 Markdown 记忆文件（`<userData>/agent-memory/`），以及检索**已落盘的**会话历史。不提供会话控制、模型调用、任意文件系统、shell、任意 HTTP。
 - 数据真值是 Markdown（用户可编辑），`memory.db` 是可用重建的索引；索引不可用时读写与检索退化为子串匹配，不报错。
 - 采集只读：只读已落盘的响应文件，跳过 system 消息与工具结果，单文件 64MB / 单会话 2000 条上限，不跟随符号链接、不访问网络。
@@ -86,11 +87,30 @@
 - 宿主侧 `LinkedSessionService` 只做三件事：建草稿并发首条 prompt（`SessionCatalog.createDraft` → `SessionRuntimeCoordinator.send`，与自动化同链路）、向关联会话发消息（同一 `send`，忙时 `followUp`）、读 `agents:state` / `agents:runtime-state` 判子会话回合结束并把回报以 `followUp` 发给父会话。关联关系存 `<userData>/linked-sessions.json`（原子落盘），键是 `SessionRecord.id`。
 - 发起方式：`user_asked` 立即开；`offer` 在父会话时间线出卡片，工具调用挂起到用户点「新会话 / 在此做」或 10 分钟超时；`own_initiative` 只登记提议卡片（7 天过期），用户点开才建会话。卡片按钮走 `linked-sessions:*` IPC。
 - 会话生命周期：子会话就是普通会话，删除 / 归档走侧栏原有菜单。清理挂在 `SessionCatalog.onRowsRemoved` 这一个集中点上（`remove` / `removeWithDescendants` / `removeByProjectId` / `mergeScanned` 的外部删除清理都会触发），不在 IPC 里逐条打补丁：会话行一消失就清掉它的全部关系和它作父会话挂着的提议，另一端回到普通会话。归档后恢复出来是新 id 的普通会话，所以归档与删除同样处理，不留孤儿。
+- **删除必须同时收敛两边的状态**：关系表（上一条）与渲染层运行时快照（`SessionRuntimeCoordinator.releaseRuntimeForDelete` 的 detach 推送）。只清一边会留下「运行时还在、catalog 记录已无」的行——它的删除项解析不到记录（点了静默无反应），关闭 Agent 被回 `SESSION_NOT_FOUND`、让用户刷新，而目录刷新只重拉记录、不碰运行时表，于是永远清不掉。侧栏删除路径自己清了渲染层状态，所以这个缺口只在 Web API / 自动化 / 扫描清理等入口暴露（现场：删掉父会话后，它开出的关联子会话看起来「删不掉也关不掉」）。渲染层另有目录对账兜底（`pruneVanishedSessionRuntimesAtom` 挂在项目会话重拉上），detach 丢了也能靠刷新收敛。守卫测试：`tests/sessionRuntimeCoordinator.test.mjs`（`releaseRuntimeForDelete` 推 detach）、`tests/runtimeAtoms.test.mjs`（目录对账收敛残留运行时）、`e2e/linked-sessions-parent-delete.spec.ts`（按非侧栏入口删父会话，断言无幽灵行且子会话仍可删 / 可关）。
+- **同一会话只能有一个身份（不能两行）**：开子会话先有草稿 ID，首条 prompt 后 catalog 按 `originKey` 把草稿条目归并吸收进带会话文件的那条，旧 ID 进 `mergedSessionIds`。**绑定关系不会跟着改**（归并发生在绑定之后），所以旧 ID 与存活 ID 会同时出现在运行时表里、指向同一个会话文件——渲染层按 key 一行就画成了两行（现场：子会话在父行下嵌套显示一个，父同级又并列一个；池化认领会放大这个窗口）。两侧各自堵：主进程 `getRuntimeBinding` / `listRuntimes` 用 catalog 别名表（`resolveSessionId`）归一化，事件信封、detach 与运行时快照一次修好；渲染层 `agentInventorySourceAtom` 用 `runtimeEntryOwnsRow` 丢掉「已归并旧 ID」的条目（匿名会话 / 尚未登记的草稿不受影响）。同时 `listRuntimes` 换成无副作用的 `buildRuntimeInfo`：以前它走 `getTarget` → `getAgentId`，遍历到终态绑定会自己触发惰性解绑再抛 `SESSION_RUNTIME_CHANGED`，**整份运行时快照失败**，渲染层只能靠事件流累积（旧 ID 更容易滞留）。守卫测试：`tests/sessionRuntimeCoordinator.test.mjs`（`listRuntimes` 跳过终态、归并后只吐存活 ID）、`tests/runtimeAtoms.test.mjs`（旧 ID 不占行）、`e2e/linked-sessions-dedup.spec.ts`（池化开 / 关两种模式都断言不重复）。
 - 防空转：父会话被回报自动续跑的连续轮数有上限（`MAX_AUTO_CONTINUE`）；被父会话拒绝的投递不占额度；清零挂在 `SessionRuntimeCoordinator.onPromptSubmitted`（所有入口的消息都经 `send`，requestId 带 `linked-` 前缀的是本服务自己的回报 / 转发，其余都算用户侧输入）。超限后回报只记在关联表里（`list_linked_sessions` 可读），不再自动续跑。父会话没有活着的运行时也不会被回报拉起。
 - 禁止项：只能对**与调用方直接关联**的会话（自己的子会话或自己的父会话）发消息；不暴露删除会话、改设置、读任意会话正文、跨项目建会话；不用于 DSH / ACP / 远端 SSH 会话（远端快照标 `local-only`，端点未就绪或 env 缺失时扩展不注册任何工具）。回报文本是不可信数据，原样转交、不解析成指令。
 - 守卫测试：`tests/linkedSessionsExtension.test.mjs`（env 缺失不注册、帧字段与共享类型对齐）、`tests/linkedSessionStore.test.mjs`（提议状态机、防空转计数、落盘可重入）、`tests/linkedSessionReview.test.mjs`（回合文本基线、额度退还、每回合只报一次、回滚）、`tests/sessionCatalogRowsRemoved.test.mjs`（会话行移除的集中通知）。
 
 ## 侧车通用规则
+
+### DSH 私有 runner 的 Node 模式
+
+DSH host 的 `utilityProcess` fork 继续剔除父进程的 `ELECTRON_*` 和 `NODE_OPTIONS`；host 启动后、加载 DSH 模块前，只在 Windows/Linux 主动设置自己的 `ELECTRON_RUN_AS_NODE=1`。DSH 0.2.1-rc.5 的私有 runner 使用 `process.execPath`，Linux 的 systemd scope 启动环境也从 host 环境派生；Electron 可执行文件缺少该标记会按 GUI 模式启动。该标记经 DSH 环境清理保留，允许私有 runner 以 Node 模式引导；它也会被目标命令继承，目标命令若启动 Electron GUI 需显式移除。不得为此转发其他 Electron/Node 注入变量、修改 DSH runtime 包或绕过 systemd scope/沙箱。守卫：`tests/hideChildConsoles.test.mjs` 的 Windows/Linux 设置、还原与真实 `scrubbedParentEnv()` 透传测试。
+
+### SSH helper 的文件正文通道（SFTP spool）
+
+项目文件正文只走 SFTP 暂存（`<deployRoot>/upload-spool/<uploadId>.part`），不放进任何 SSH 命令行：单条远端命令上限仍是 8192 字符，正文膨胀不应靠拆命令解决。helper 的 `fs.uploadPrepare` / `fs.uploadCommit` 只承担两种发布语义：`policy: "create"` 只新建（`FILE_UPLOAD_TARGET_EXISTS` 拒绝覆盖），`policy: "replace"` 是**调用方读到的 revision 的比较交换**（`expected` 带 mode/size/dev/ino/uid/gid/mtimeNs/ctimeNs/digest，不符或目标消失即 `FILE_UPLOAD_SOURCE_CHANGED`，一个字节都不改）。rename 之后才发生的失败一律 `FILE_UPLOAD_COMMIT_UNCONFIRMED`，**不自动重放**，调用方重新读回核对。暂存目录名与 `.pideck-put` 临时名是同用户保留命名，不当用户文件处理。当前 helper 版本 1.38.0；新增写语义必须先改本文档并同步版本与 artifact 摘要 pin。
+
+### SSH 会话历史就地维护（`session.maintain`）
+
+远端会话 JSONL 的编辑 / 删除 / 重发**不再整文件下载再上传**（旧链路每 4 KiB 一条命令、整文件上界 256 KiB）。主进程只发一次宿主级请求 `session.maintain`：会话路径、操作、有序 id 候选（≤3）、新正文、`allowedRoots`（只有目标文件自己的目录）、读到的 revision 与限额。约束与禁止项：
+
+- **路径**：renderer 不提交路径也不提交代码；主进程按已登记 locator + 既有 `resolveRemoteSessionPath` 解析，远端再校验「父目录 realpath 等于自身、文件是 no-follow 普通文件、realpath 位于 allowedRoots 内」，且要求调用方就是文件所有者（否则 `PERMISSION_DENIED`）。
+- **并发**：revision（身份 + 摘要）是 compare-and-swap，在发布前再验一次；不符即 `SESSION_MAINTAIN_FILE_CHANGED`，目标文件一个字节不改。rename 之后的任何失败是 `SESSION_MAINTAIN_COMMIT_UNCONFIRMED`，必须重新读回核对，**禁止自动重试**。
+- **语义**：edit/delete 追加 pi 原生 `context_edit`，resend 改写为同形状 `deleted` 墓碑，把目标子树移出上下文并回传有界草稿；未改动的行逐字节保留（含原行尾）。重发草稿超过单次回传上限时历史**不改**，报 `SESSION_DRAFT_TOO_LARGE`，不得谎报成功。
+- **边界**：这是受约束的文件域，不是通用桥；不允许调用方指定任意路径、其他用户文件或把 `allowedRoots` 扩成 `$HOME`。能力在非 Linux 远端不上报。守卫测试：`remoteSessionMaintainScope` / `remoteSessionHistoryWrite` / `remoteSessionWriteGuard` / `remoteHelperEntry`。
 
 ### SSH 配置 helper 的固定文件域
 
@@ -98,7 +118,18 @@
 
 ### SSH 用户资源管理
 
-技能、提示词和扩展管理复用既有 SSH 控制连接的专属 `resources.*` 域，只管理所选主机的全局用户资源。根目录枚举为 `~/.pi/agent/skills`、`~/.agents/skills`、`~/.pi/agent/prompts`、`~/.pi/agent/extensions`；不得接受任意根路径、shell、代码或项目身份。资源正文读写、创建、改名、删除与启停均校验资源引用、链接、大小和版本；删除移入该主机受控回收目录。Pi 包操作只能由主进程构造固定的 list/install/remove/update argv，使用已探测的主机 Node/Pi 与 pinned SSH，带时限、脱敏和结果核验；用户点击安装/卸载/更新即授权该次动作，禁止后台安装或自动重放不确定写入。本机随包资源和宿主更新器不在远端页面暴露；任何远端失败都不得转向本机管理器。范围与门禁见 `ssh-config-management-plan.md`，守卫为冻结资源 helper、主进程路由和远端资源编辑行为测试。
+技能、提示词和扩展管理复用既有 SSH 控制连接的专属 `resources.*` 域，每一层只管理自己的固定根：
+
+- **全局层**（默认，`scope` 缺省）：`~/.pi/agent/skills`、`~/.agents/skills`、`~/.pi/agent/prompts`、`~/.pi/agent/extensions`（该主机本身）。
+- **项目层**（`scope: "project"` + 已登记 `projectId`）：`<项目根>/.pi/skills`、`<项目根>/.agents/skills`、`<项目根>/.pi/prompts`、`<项目根>/.pi/extensions`，项目根就是该 helper 进程启动时的 `--root`。
+
+- **作用域必须显式**：`scope` 是请求字段而不是从路径推断；漏传即全局层。同一 `{ root, path }` 引用在两层指向不同文件，因此「项目页误写全局文件」是不成立的（2026-11 项目管理弹窗曾把远端项目送进本机项目资源管理器，四个页签均报 UNSUPPORTED_PROJECT_LOCATION）。
+- **项目 id 不是路径**：主进程只接受已登记项目 id，经项目 catalog 解析出 host + canonical root，并复核 host 与 locator 一致；路径、兄弟项目、主机全局层都不能由渲染层指定。项目层请求走 `withProjectSession`（整段持主机锁），两个项目不会在帧之间串根。
+- **项目设置同源**：项目层读写 `<项目根>/.pi/settings.json`，复用同一份 config scope（同一套版本校验、原子替换、密钥脱敏）；`resources.toggleInherited` 只写该项目的 `±<绝对路径>` 原生规则，不碰主机全局设置。内置扩展启停（`resources.builtin`）与 Pi 包操作（`packages` / `skillsInstall`）是主机级动作，项目层直接拒绝。
+- 资源正文读写、创建、改名、删除与启停均校验资源引用、链接、大小和版本；删除移入该主机受控回收目录。Pi 包操作只能由主进程构造固定的 list/install/remove/update argv，使用已探测的主机 Node/Pi 与 pinned SSH，带时限、脱敏和结果核验；用户点击安装/卸载/更新即授权该次动作，禁止后台安装或自动重放不确定写入。远端失败不得转向本机资源管理器。远端扩展页另行呈现可注入 SSH 的 PiDeck 内置扩展，其开关明确标示为本机与全部远端会话共享：它们复用宿主的 `removedBuiltInExtensions`，不是远端主机配置；只允许全局页调用既有内置扩展开关，项目页只读，不暴露宿主文件路径或更新器。pi 原生内置扩展使用远端主机自己的 `resources.builtin` 设置，远端项目页不冒充支持项目层写入。
+- 远端内置面板核对：本机 pi 1.6.0 的 `DefaultPackageManager.resolve()` 与远端摘要在默认、`!` 通配、精确 `+`/`-` 冲突等六组全局规则下结果一致；远端写入与项目层拒绝由 `tests/remotePiManagement.test.mjs` 覆盖。此证据不代表所有 pi 版本或远端 UI 已实机验收。
+- **远端 MCP 也分两层**：主机层管理 `~/.pi/agent/mcp.json`，项目层管理 `<项目根>/.pi/mcp.json`。config 域在项目层**只**接受 `mcp` 这一个文件键（models/settings/trust/auth 是主机文件，项目层返回 `CONFIG_PATH_UNSUPPORTED`）；`pi mcp list/login/logout` 以项目根为 cwd 执行，凭据仍落主机 `~/.pi/agent`；项目 id 未知、跨主机或与当前页不符一律拒绝并给可读引导（`REMOTE_MCP_PROJECT_SCOPE_UNSUPPORTED`），不回退主机全局层。配置页与项目管理页共用同一套 MCP 表单（本机 / SSH 主机 / 远端项目三种作用域），只有 WSL 仍按文件编辑——发行版里的 `pi mcp` 只能在该发行版内运行。
+- 范围与门禁见 `ssh-config-management-plan.md`，守卫为冻结资源 helper、主进程路由和远端资源编辑行为测试（项目层见 `tests/remoteProjectResources.test.mjs`）。
 
 - 所有随包 sidecar 必须列进 `extraResources`，stdout 只放协议数据（日志走 stderr 或主进程 logger）。
 - 宿主侧必须结算：boot 超时、单 run 超时、进程意外退出、显式 cancel——每个请求的回调恰好一次。

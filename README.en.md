@@ -11,7 +11,7 @@
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)
 ![Electron](https://img.shields.io/badge/Electron-43.8.7-47848f)
 ![React](https://img.shields.io/badge/React-19-61dafb)
-![Version](https://img.shields.io/badge/version-0.13.2-blue)
+![Version](https://img.shields.io/badge/version-0.14.5-blue)
 
 <!-- star-history:start -->
 <picture>
@@ -42,7 +42,7 @@
   - [📑 Table of Contents](#-table-of-contents)
   - [✨ Highlights](#-highlights)
   - [📋 Changelog](#-changelog)
-    - [v0.13.2 Release Highlights](#v0132-release-highlights)
+    - [v0.14.3 Release Highlights](#v0143-release-highlights)
   - [🧩 Features](#-features)
     - [Workspace & Projects](#workspace--projects)
     - [Sessions & Conversation](#sessions--conversation)
@@ -83,10 +83,18 @@
 
 ## 📋 Changelog
 
-> **Latest: v0.13.2** (2026-11-21)
+> **Latest: v0.14.5** (2026-12-14)
 
-### v0.13.2 Release Highlights
-- ✨ **Remote Git requests keep their admitted timeout**
+### v0.14.5 Release Highlights
+- 🚀 **Discover and resume durable Codex and CodeBuddy sessions**
+- 🚀 **Antigravity usage quotas and reset countdowns**
+- 🚀 **A more capable session-start composer**
+- 🚀 **Customizable composer metrics**
+- 🚀 **Clearer action feedback across the workbench**
+- ✨ **ACP session discovery and switching are more reliable**
+- ✨ **ACP tool usage and streaming state stay accurate**
+- ✨ **Automation cancellation preserves its terminal state**
+- ✨ **Editor limits preserve unsaved work**
 
 [View Full Changelog →](CHANGELOG.md)
 

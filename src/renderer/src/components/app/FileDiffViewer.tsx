@@ -35,6 +35,7 @@ import { showNotice } from "../../utils/notice";
 import { isBinaryExtension, isImageFile, isPdfFile } from "../../utils/isTextFile";
 import { updateInstallPreflightTasksAtom } from "../../atoms/update-install-preflight";
 import { HtmlPreview, openPreviewExternal } from "./preview/HtmlPreview";
+import { OpenHtmlInBrowserButton } from "./preview/OpenHtmlInBrowserButton";
 import { fileLoadErrorMessage } from "./fileLoadErrorMessage";
 
 /** 内容指纹（与主进程 localTextRevision 同一算法）：保存时带上它做乐观锁。 */
@@ -93,8 +94,7 @@ export function FileDiffViewer(props: {
 	 * 的 allowSave 翻成 true，之后才挂自动保存与 Ctrl+S。
 	 */
 	onRequestEditable?: () => void;
-	/** HTML 文件点击预览时，切换到内置浏览器面板预览。 */
-	onPreviewHtml?: (filePath: string) => void;
+	onOpenInBrowser?: (url: string) => void;
 	theme?: "light" | "dark";
 	/** 单个文件超过此大小（MB）时不加载编辑器。默认 5MB。 */
 	maxFileSizeMB?: number;
@@ -143,8 +143,7 @@ export function FileDiffViewer(props: {
 	});
 	// 「转为可编辑」二次确认：解锁后本 tab 就能自动保存/Ctrl+S，所以把后果（直接写这个路径）先摆给用户。
 	const [unlockConfirmOpen, setUnlockConfirmOpen] = useState(false);
-	// 重新加载（重读磁盘）：内容只在打开/切 Tab 时读一次，AI 或外部工具改完磁盘后
-	// 面板仍是旧快照。自增这个序号触发加载 effect 重跑，等价于「关掉重开」。
+	const lastReadLimit = useRef(maxFileSize);
 	const [reloadNonce, setReloadNonce] = useState(0);
 	const [reloadConfirmOpen, setReloadConfirmOpen] = useState(false);
 	// diff 模式为只读对比视图（第三方渲染库），无需编辑态切换
@@ -154,6 +153,7 @@ export function FileDiffViewer(props: {
 	const reportDirty = (next: boolean) => {
 		if (dirtyRef.current === next) return;
 		dirtyRef.current = next;
+		setDirty(next);
 		props.onDirtyChange?.(next);
 	};
 	const [saving, setSaving] = useState(false);
@@ -215,7 +215,6 @@ export function FileDiffViewer(props: {
 
 	useEffect(() => {
 		// 每个 tab 重置编辑状态：view 可编辑（源码即编辑），diff 只读对比无编辑态。
-		setDirty(false);
 		reportDirty(false);
 		setPreview(defaultPreview);
 		// 清掉上一个文件的 Blob URL（媒体预览随 tab 切换失效）
@@ -225,7 +224,8 @@ export function FileDiffViewer(props: {
 
 	useEffect(() => {
 		let cancelled = false;
-		// 每次重载（含大小上限变化）都失效旧 timer；读取失败时绝不能把旧缓冲写回。
+		lastReadLimit.current = maxFileSize;
+		// 每次重载都失效旧 timer；读取失败时绝不能把旧缓冲写回。
 		saveGenerationRef.current += 1;
 		savePendingRef.current = null;
 		saveReadyRef.current = false;
@@ -301,7 +301,6 @@ export function FileDiffViewer(props: {
 					}
 					if (!cancelled && !missing) {
 						saveReadyRef.current = true;
-						setDirty(false);
 						reportDirty(false);
 					}
 				}
@@ -347,10 +346,12 @@ export function FileDiffViewer(props: {
 			cancelled = true;
 			saveReadyRef.current = false;
 		};
-		// readContent/readOriginalContent 是稳定的 API 回调（上层已 useCallback），
-		// 不参与 effect deps，避免父组件因其他状态变化重渲染时反复加载文件导致编辑器重置到顶部。
-		// 两侧缓存内容都需要监听：同一路径可在多个历史提交 Diff tab 之间切换。
-	}, [props.filePath, props.fileTarget?.projectId, props.fileTarget?.relativePath, props.activeTabId, props.originalContent, props.modifiedContent, props.fileAccessScope?.projectId, isDiffMode, maxFileSize, reloadNonce]);
+		// 监听历史 Diff 的两侧缓存；大小上限由下方 effect 单独处理，避免清理掉未保存编辑。
+	}, [props.filePath, props.fileTarget?.projectId, props.fileTarget?.relativePath, props.activeTabId, props.originalContent, props.modifiedContent, props.fileAccessScope?.projectId, isDiffMode, reloadNonce]);
+
+	useEffect(() => {
+		if (maxFileSize !== lastReadLimit.current && !dirtyRef.current) setReloadNonce((current) => current + 1);
+	}, [maxFileSize]);
 
 	const handleClose = useCallback(() => {
 		props.onClose();
@@ -393,7 +394,6 @@ export function FileDiffViewer(props: {
 				while (saveGeneration === saveGenerationRef.current) {
 					const latest = contentRef.current;
 					if (latest === lastSavedRef.current) {
-						setDirty(false);
 						reportDirty(false);
 						setSaveError(null);
 						return true;
@@ -491,7 +491,6 @@ export function FileDiffViewer(props: {
 			// 先写 ref 再触发 React 更新，保证 debounce timer 不会保存上一个 render 的值。
 			contentRef.current = value;
 			setContent(value);
-			setDirty(true);
 			reportDirty(true);
 			props.onDirty?.();
 			scheduleAutoSave();
@@ -614,21 +613,11 @@ export function FileDiffViewer(props: {
 						</Button>
 					)}
 					{(isMarkdown || isHtml || isSvg || isCsv) && !isDiffMode && !loading && !error && (
-						<Button
-							variant="ghost"
-							size="icon-sm"
-							title={preview ? t("editor.source") : t("editor.preview")}
-							onClick={() => {
-								if (isHtml && props.onPreviewHtml) {
-									props.onPreviewHtml(props.filePath);
-								} else {
-									setPreview(!preview);
-								}
-							}}
-						>
+						<Button variant="ghost" size="icon-sm" title={preview ? t("editor.source") : t("editor.preview")} onClick={() => setPreview(!preview)}>
 							{preview ? <FileCode size={15} /> : <Eye size={15} />}
 						</Button>
 					)}
+					{isHtml && !isDiffMode && !loading && !error && props.onOpenInBrowser && <OpenHtmlInBrowserButton content={content} fileName={fileName} onOpen={props.onOpenInBrowser} />}
 					{!loading && !error && !dedicatedPreview && (
 						<Button variant="ghost" size="icon-sm" title={wordWrap ? t("editor.wordWrapOff") : t("editor.wordWrapOn")} aria-label={t("editor.wordWrap")} aria-pressed={wordWrap} className={cn(wordWrap && "text-foreground")} onClick={toggleWordWrap}>
 							<WrapText size={15} />
@@ -747,7 +736,7 @@ export function FileDiffViewer(props: {
 						{!isDiffMode && preview && isMarkdown && (
 							// scroll-ok: text —— 单一文本块（pre / markdown 正文），没有行列表可切，虚拟化无从下手。
 							<div className="markdown-body markdown-preview-chrome h-full overflow-y-auto px-6 py-6 text-body text-text-primary font-sans">
-								<FileLinkBaseProvider baseDir={markdownPreviewBaseDir} projectId={props.fileTarget?.projectId ?? fileLinkContext.scope?.projectId} projectRoot={markdownPreviewProjectRoot} sessionId={fileLinkContext.sessionId}>
+								<FileLinkBaseProvider baseDir={markdownPreviewBaseDir} projectId={props.fileTarget?.projectId ?? fileLinkContext.scope?.projectId} projectRoot={markdownPreviewProjectRoot} remoteRoot={fileLinkContext.remoteRoot} sessionId={fileLinkContext.sessionId}>
 									<MarkdownStream text={content} onOpenExternal={openPreviewExternal} remarkPlugins={FILE_PREVIEW_REMARK_PLUGINS} rehypePlugins={FILE_PREVIEW_REHYPE_PLUGINS} urlTransform={defaultUrlTransform} />
 								</FileLinkBaseProvider>
 							</div>

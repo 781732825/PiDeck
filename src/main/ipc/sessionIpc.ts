@@ -266,6 +266,7 @@ export type DshBackendIpcDeps = {
 };
 
 export type SessionIpcDeps = {
+	scheduleAcpCatalogRefresh?: (projectId: string) => void;
 	projectStore: ProjectStore;
 	settingsStore: SettingsStore;
 	sessionScanner: SessionScanner;
@@ -321,7 +322,7 @@ export type SessionIpcDeps = {
 	 * **绝不**落回本机/生图那条「没有会话文件」的分支——那条分支会把远端历史读成一个空页，
 	 * 再被渲染层 force 写进缓存（重启后点开远端会话看不到历史）。
 	 */
-	readRemoteSessionHistoryPage?: (input: { hostId: string; locator: import("../../shared/projectLocation").SshSessionLocator; before?: number }) => Promise<import("../../shared/types").SessionMessagePage>;
+	readRemoteSessionHistoryPage?: (input: { hostId: string; locator: import("../../shared/projectLocation").SshSessionLocator; before?: number; beforeEntryId?: string; afterEntryId?: string }) => Promise<import("../../shared/types").SessionMessagePage>;
 	copyCatalogSession: (sessionId: string) => Promise<{ cancelled: boolean; targetSessionId?: string }>;
 	exportCatalogSessionHtml: (sessionId: string) => Promise<Record<string, unknown> & { path: string }>;
 	/**
@@ -433,6 +434,7 @@ export function registerSessionIpc(deps: SessionIpcDeps): void {
 
 	// 会话列表与查找域（sessions:list / 跨会话与会话内查找 / catalog 缓存回显 + 后台扫描）在独立模块注册，位置保持原位。
 	registerSessionListIpc({
+		scheduleAcpCatalogRefresh: deps.scheduleAcpCatalogRefresh,
 		projectStore,
 		settingsStore,
 		sessionScanner,

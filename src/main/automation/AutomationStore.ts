@@ -1,6 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { dirname } from "node:path";
 import type {
 	AutomationBudget,
 	AutomationChangedEvent,
@@ -21,6 +19,8 @@ import type {
 import { isAutomationRunTerminal } from "../../shared/types";
 import { nextAutomationCronOccurrence, parseAutomationCron } from "./automationCron";
 import { trimAutomationRunHistory } from "./automationPolicy";
+import { readAutomationFile } from "./readAutomationFile";
+import { persistScheduleAcknowledgement, writeAutomationFile, type PersistedAutomationState } from "./writeAutomationFile";
 
 const SCHEMA_VERSION = 1;
 const MAX_RUN_EVENTS = 200;
@@ -37,14 +37,6 @@ export const DEFAULT_AUTOMATION_SETTINGS: AutomationSettings = {
 	historyLimit: 200,
 };
 
-type PersistedAutomationState = {
-	version: number;
-	revision: number;
-	settings: AutomationSettings;
-	tasks: AutomationTask[];
-	runs: AutomationRun[];
-};
-
 type RunPatch = Partial<Omit<AutomationRun, "id" | "taskId" | "taskName" | "projectId" | "events">>;
 
 /**
@@ -53,22 +45,17 @@ type RunPatch = Partial<Omit<AutomationRun, "id" | "taskId" | "taskName" | "proj
  */
 export class AutomationStore {
 	private state: PersistedAutomationState = createEmptyState();
+	private loaded = false;
 	private saveQueue: Promise<void> = Promise.resolve();
 	private readonly listeners = new Set<(event: AutomationChangedEvent) => void>();
 
 	constructor(private readonly filePath: string) {}
 
 	async load(now = Date.now()): Promise<AutomationSnapshot> {
-		let shouldPersist = false;
-		try {
-			const raw = await readFile(this.filePath, "utf8");
-			const normalized = normalizePersistedState(JSON.parse(raw) as unknown);
-			this.state = normalized.state;
-			shouldPersist = normalized.changed;
-		} catch {
-			this.state = createEmptyState();
-			shouldPersist = true;
-		}
+		this.loaded = false;
+		const normalized = normalizePersistedState(await readAutomationFile(this.filePath));
+		this.state = normalized.state;
+		let shouldPersist = normalized.changed;
 
 		// A process restart loses the live runtime binding. Never pretend a persisted
 		// queued/running run can resume safely; keep the session for audit and mark it.
@@ -85,10 +72,17 @@ export class AutomationStore {
 		}
 		this.state.runs = trimAutomationRunHistory(this.state.runs, this.state.settings.historyLimit);
 		if (shouldPersist) await this.persist();
+		this.loaded = true;
 		return this.getSnapshot(now);
 	}
 
+	/** 启动可以在自动化不可用时继续，但空的内存初值不能作为正式存档读写。 */
+	private assertLoaded(): void {
+		if (!this.loaded) throw new Error("Automation is unavailable. Check automation.json and restart PiDeck.");
+	}
+
 	getSnapshot(now = Date.now()): AutomationSnapshot {
+		this.assertLoaded();
 		return cloneSerializable({
 			revision: this.state.revision,
 			settings: this.state.settings,
@@ -187,7 +181,7 @@ export class AutomationStore {
 			const before = this.state.tasks.length;
 			this.state.tasks = this.state.tasks.filter((task) => task.id !== taskId);
 			deleted = this.state.tasks.length !== before;
-		}, false);
+		});
 		return deleted;
 	}
 
@@ -201,11 +195,9 @@ export class AutomationStore {
 	}
 
 	async acknowledgeSchedule(taskId: string, scheduledAt: number): Promise<void> {
-		const task = this.state.tasks.find((candidate) => candidate.id === taskId);
-		if (!task) return;
-		await this.mutate(() => {
-			task.lastScheduledAt = Math.max(task.lastScheduledAt ?? 0, scheduledAt);
-			task.updatedAt = Math.max(task.updatedAt, scheduledAt);
+		this.assertLoaded();
+		await this.enqueueWrite(async () => {
+			if (await persistScheduleAcknowledgement(this.filePath, this.state, taskId, scheduledAt)) this.emitChanged();
 		});
 	}
 
@@ -288,37 +280,39 @@ export class AutomationStore {
 			}
 			run.updatedAt = patch.updatedAt ?? event?.at ?? Date.now();
 			updated = cloneSerializable(run);
-		}, false);
+		});
 		return updated;
+	}
+
+	get schedulerCheckedThrough(): number | undefined {
+		return this.state.schedulerCheckedThrough;
+	}
+
+	saveSchedulerCheckpoint(checkedThrough: number): Promise<void> {
+		this.assertLoaded();
+		this.state.schedulerCheckedThrough = checkedThrough;
+		return this.persist();
 	}
 
 	async flush(): Promise<void> {
 		await this.saveQueue;
 	}
 
-	private async mutate(mutator: () => void, alwaysNotify = true): Promise<void> {
-		const beforeRevision = this.state.revision;
+	private async mutate(mutator: () => void): Promise<void> {
+		this.assertLoaded();
 		mutator();
-		// Callers can use alwaysNotify=false for idempotent operations. Detecting a
-		// deep mutation is deliberately avoided; they leave revision unchanged when no-op.
-		if (!alwaysNotify && beforeRevision === this.state.revision) {
-			// Mutation functions do not touch revision directly. For no-op-aware callers,
-			// cheaply compare the serialized business state before deciding is impossible
-			// after mutation, so they should simply tolerate an extra revision/persist.
-		}
 		this.state.revision += 1;
 		await this.persist();
 		this.emitChanged();
 	}
 
 	private persist(): Promise<void> {
-		const snapshot = JSON.stringify(this.state, null, 2);
-		this.saveQueue = this.saveQueue
-			.catch(() => undefined)
-			.then(async () => {
-				await mkdir(dirname(this.filePath), { recursive: true });
-				await writeFile(this.filePath, snapshot, "utf8");
-			});
+		// Take the snapshot at the front of the queue, after any preceding acknowledgement settles.
+		return this.enqueueWrite(() => writeAutomationFile(this.filePath, this.state));
+	}
+
+	private enqueueWrite(write: () => Promise<void>): Promise<void> {
+		this.saveQueue = this.saveQueue.catch(() => undefined).then(write);
 		return this.saveQueue;
 	}
 
@@ -343,6 +337,7 @@ function normalizePersistedState(value: unknown): { state: PersistedAutomationSt
 	const tasks = Array.isArray(value.tasks) ? value.tasks.map(normalizePersistedTask).filter((task): task is AutomationTask => task !== undefined) : [];
 	const runs = Array.isArray(value.runs) ? value.runs.map(normalizePersistedRun).filter((run): run is AutomationRun => run !== undefined) : [];
 	const state: PersistedAutomationState = {
+		schedulerCheckedThrough: finiteOptional(value.schedulerCheckedThrough),
 		version: SCHEMA_VERSION,
 		revision: finiteInteger(value.revision, 0, 0),
 		settings: normalizeSettings(value.settings),
@@ -549,12 +544,6 @@ function createRunEvent(type: AutomationRunEventType, at: number, message?: stri
 }
 
 function statusToEventType(status: AutomationRunStatus): AutomationRunEventType {
-	if (status === "budget-exhausted") return "budget-exhausted";
-	if (status === "timed-out") return "timed-out";
-	if (status === "interrupted") return "interrupted";
-	if (status === "skipped") return "skipped";
-	if (status === "aborted") return "aborted";
-	if (status === "failed") return "failed";
 	if (status === "succeeded") return "completed";
 	if (status === "running") return "prompt-accepted";
 	return status;

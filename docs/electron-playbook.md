@@ -27,7 +27,7 @@
 - Chromium 沙箱默认关闭是刻意的（Windows 安全软件/旧驱动在沙箱初始化触发 `0x80000003`）；关闭时显式 `appendSwitch("no-sandbox")`。开关改动需整应用重启。
 - `setWindowOpenHandler` 主窗口与 webview guest 都要注册：走 `openExternalUrl` 并 deny；浮动窗/插件视图/选择浮窗一律 `deny`。
 - webview 安全（`configureBrowserPanelWebviewHost`，只在主窗口注册一次）：专属 `partition` 强制 `sandbox: true` / `nodeIntegration: false` / `webSecurity: true`；删除外部传入的 `preload` / `allowpopups`；`did-attach-webview` 校验 partition，不符立即 close。
-- 导航白名单三层都要过：`will-frame-navigate` / `will-redirect` / `setWindowOpenHandler`（只拦一层会被重定向绕过）。内置浏览器的 URL 判定统一走 `isAllowedBrowserPanelUrl`（`src/main/browser/browserSecurity.ts`）。
+- 导航白名单三层都要过：`will-frame-navigate` / `will-redirect` / `setWindowOpenHandler`（只拦一层会被重定向绕过）。内置浏览器的常规导航只允许 HTTP(S) 和空白页（`src/main/browser/browserSecurity.ts`）。宿主可在主框架打开单文件 HTML 快照（`pideck-html://browser/`）。文件经过原有读取边界后，以令牌索引的快照保存在主进程内存中，单份上限 16 MiB。浏览器 partition 的独立 handler 使用 CSP sandbox 隔离。
 - 自定义标题栏改动要验证三平台控制按钮、拖拽区、双击最大化。
 - 窗口**呈现态**（normal / maximized / fullscreen）由 `src/main/index.ts` 的 `mainWindowVisualIntent` 跟踪（`trackMainWindowVisualIntent` 监听 maximize / unmaximize / enter-full-screen / leave-full-screen）。所有唤回路径（托盘双击、`app.activate`、桌面宠物、通知/协议深链唤起）一律走 `revealMainWindow`，禁止直接 `show() + focus()`：Windows 上「最小化 → show()」不会恢复最大化，窗口会停在伪全屏几何，下次还原就掉回正常尺寸。恢复策略集中在纯模块 `src/main/windowReveal.ts`（`planMainWindowReveal` 纯函数，`tests/windowRevealState.test.mjs` 固定矩阵）：全屏意图先 `maximize()` 再 `setFullScreen(true)`，退出全屏才能回到最大化。
 - **透明/无边框窗口的 bounds 会被系统放大**（Windows 实测：悬浮球窗口 `224×104` 被放大到 `690×632`）：窗口内可视内容的锚点随窗口尺寸漂移（拖动后自动跑、静止也偏移），放大后的透明区域还会拦截下层页面点击（透明像素同样命中）。规则：高频移动一律走 `moveWindowWithSize`（`src/main/windowGeometry.ts`，强制带设计尺寸），尺寸用 `WindowSizeGuard` 定期拉回（悬浮球 1s、桌宠 5s；窗口销毁自动停表）；新增透明/无边框窗口必须登记守卫。窗口尺寸要贴合可见内容——删掉气泡/标题等 UI 后同步收紧窗口，别留大片透明命中区。
@@ -62,6 +62,8 @@
 
 ## 原生模块与打包
 
+- **打包默认图标为白底 pi-tui，三色主体占底板宽高的 65%**：修改 `build/icon-pi-tui.svg` 后运行 `npm run make-icon`，同步生成 `icon.ico` / `icon.icns` / `icons/*.png` 与运行时 PNG。Windows ICO、`icon-pi-tui-windows.png` 和 `icon-classic-windows.png` 不加外层留白；macOS/Linux 的 PNG 与 ICNS 保留每边 6.25% 边距。`appWindowLogo.ts` 按平台选图，避免运行后任务栏又缩小。托盘使用从同源 SVG 去掉底板与阴影生成的 `icon-classic-tray*.png` / `icon-pi-tui-tray.png`，初建与切换风格都显式选择透明底资源，避免窗口圆角底板缩成四角边框；经典标按系统托盘明暗切换黑白，并监听主题变化刷新，自定义图片保持原样。安装器和 exe 图标在构建时固定；「Logo 风格 / 自定义 Logo」只改变运行时图标与应用内品牌位。验证：`node --test tests/iconPiTui.test.mjs tests/appWindowLogo.test.mjs tests/macIcon.test.mjs`。
+- **应用内品牌位与系统图标同规格**：经典标为白底深灰主体，三色标保留品牌原色；主体均占底板宽高的 65%。启动页的内联 SVG/CSS 与 `LogoMark` 对齐，关于、新建/空态和设置预览共用白底图标。桌面与 Web 标题栏使用 `LogoMark variant="inline"`：18px 透明底主体，不加底板、阴影或描边，经典标随明暗主题切换黑白以保持对比。经典动画在白底容器内固定用深灰色，避免暗色主题下反白失去对比；用户自定义图片不叠底板、不改变主体占比。覆盖见 `tests/brandLogoSurfaces.test.mjs`、`tests/appearanceLogoPreview.test.mjs`、`tests/piTuiLogo.test.mjs`。
 - node-pty 等原生模块必须 `asarUnpack` 并 postinstall 修权限（`scripts/fix-pty-permissions.js`）；afterPack 删 node_modules 冗余文件必须有对应测试（`tests/afterPackCleanup.test.mjs`）。
 - 资源路径用 `process.resourcesPath` / `app.getAppPath()` 推导，禁止裸 `__dirname` 假设 asar 可读；preload 路径走 `preloadPath.ts`。
 - **原生模块禁止顶层静态 import**：JS 包装可能在模块求值时同步加载对应平台二进制（koffi 即如此），跨 arch 打包时可选依赖（`@koromix/koffi-*`）不会自动跟随，缺二进制环境启动即崩（issue #313）。必须经专属模块函数内 `createRequire` 惰性加载 + try/catch 降级；守卫 `tests/cua/cuaKoffiFallback.test.mjs`，同约束见 `nodePtyRuntime.ts`。

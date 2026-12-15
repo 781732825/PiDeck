@@ -4,7 +4,7 @@ import type { ChatMessage } from "../../../../../shared/types";
 import { type SessionScrollAnchor, type SessionSendState } from "../../../atoms";
 import type { MessageScrollerScrollApi } from "../../../components/agents/message-scroller";
 import { browsePinScrollTop, resolvePinnedRowFallback, shouldCompensateBrowsePin, type BrowsePin } from "../../timeline/browsePin";
-import { latestUserMessage, type SendScrollPositioner } from "../../timeline/sendScroll";
+import { latestConfirmedUserMessageId, latestUserMessage, resolveSendBaselineTransition, type SendMessageBaseline, type SendScrollPositioner } from "../../timeline/sendScroll";
 import { shouldIgnoreFollowReport } from "../../timelineJumpGuard";
 import type { VisibleTimelineRow } from "../../timeline/useVisibleTimelineRows";
 import { findBrowsePin } from "./timelineSurfacePolicy";
@@ -32,7 +32,7 @@ export interface TimelineScrollOwnershipOptions {
 	pendingJumpRef: RefObject<unknown>;
 	settleScrollCancelRef: RefObject<(() => void) | undefined>;
 	sendScrollRef: RefObject<SendScrollPositioner>;
-	sendMessageBaselineRef: RefObject<{ ownerKey: string; messageId: string | undefined; entryId: string | undefined } | undefined>;
+	sendMessageBaselineRef: RefObject<SendMessageBaseline | undefined>;
 	pendingSendScrollRef: RefObject<{ ownerKey: string; messageId: string } | undefined>;
 	positionedSendMessageRef: RefObject<string | undefined>;
 	restoreAnchor: SessionScrollAnchor | undefined;
@@ -59,8 +59,8 @@ export interface TimelineScrollOwnership {
 	scrollTimelineBy: (deltaY: number) => void;
 	pinViewportAfterPrepend: (nextTop: number) => void;
 	captureBrowsePin: (freeze: boolean) => void;
-	pinBrowseRow: () => void;
-	setAutoScrollFromScroller: (following: boolean) => void;
+	pinBrowseRow: (direction?: "newer") => void;
+	setAutoScrollFromScroller: (following: boolean, userRelock?: boolean) => void;
 }
 
 /**
@@ -116,6 +116,9 @@ export function useTimelineScrollOwnership(options: TimelineScrollOwnershipOptio
 		// 触发一次大幅 scrollTop clamp 并派发 scroll；若此刻仍有在途 rAF 扩窗或
 		// 待消费批次，会把刚收回的窗口又扩回去（「回底按钮连点无效」的直接根因）。
 		invalidateHistoryBrowsing();
+		// 显式点击「回到底部」必须清掉发送定位残留垫片（cancel() 为防上滚 clamp 会保留留白，
+		// 但点回底按钮就是要看对话真实末尾，不该滚进一片空白垫片里）。
+		sendScrollRef.current.reset();
 		settleScrollCancelRef.current?.();
 		settleScrollCancelRef.current = undefined;
 		markProgrammaticScroll();
@@ -189,61 +192,70 @@ export function useTimelineScrollOwnership(options: TimelineScrollOwnershipOptio
 	 * 浏览态钉行：上方长高后把冻住的那一轮拉回 expectedViewportTop。
 	 * 必须走 restoreAt。人手滚动不走这里（只更新 expected，见 handleTimelineScroll）。
 	 */
-	const pinBrowseRow = useCallback(() => {
-		// 消费式读取放在最前面：本函数任何一条出口都算结算了这一帧的插入标记。
-		// 标记由 consumeExpandBatch 每帧置 true（只要有 pending），所以这里清掉不会
-		// 永久丢信号 —— 下一帧还在扩窗就会重新置上。
-		// 清在出口之外是必须的：只清某几条分支，正常路径（扩窗帧最常见）和
-		// skip/autoScroll 提前 return 都会把 true 留到下一帧，那一帧若因 Markdown 异步
-		// 长高把钉行挤出虚拟区，就会把「内容自己长高」误判成「正在扩窗插入」并补一次。
-		// 贴底（autoScroll）与 skip 本来就不该补偿，清标记正是结算这件事的写法。
-		const expanding = expandInsertedRef.current;
-		expandInsertedRef.current = false;
-		if (skipBrowsePinRef.current || autoScrollRef.current || sendScrollRef.current.isAnimating) return;
-		const pin = browsePinRef.current;
-		const timeline = timelineRef.current;
-		if (!pin || !timeline) return;
-		const currentTop = measurePinnedRowTop(timeline, pin.messageId);
-		const nextHeight = timeline.scrollHeight;
-		// 钉行不在 DOM（虚拟区外的行不渲染，扩窗分帧期间常见）：按容器高度差兜底。
-		// 必须放在 shouldCompensateBrowsePin 之前 —— 它在 currentViewportTop === null
-		// 时返回 false（browsePin.ts:shouldCompensateBrowsePin），放在后面就是死代码。
-		if (currentTop === null) {
-			const delta = resolvePinnedRowFallback({
-				expanding,
-				previousHeight: pinFallbackHeightRef.current,
-				nextHeight,
-				viewportHeight: timeline.clientHeight,
-			});
-			// 更新点必须在所有出口之前，否则 shouldCompensate 早退后高度基准停在很早的值，
-			// 下一次 null 会把已经补过的量再补一遍。
+	const pinBrowseRow = useCallback(
+		(direction?: "newer") => {
+			// 消费式读取放在最前面：本函数任何一条出口都算结算了这一帧的插入标记。
+			// 标记由 consumeExpandBatch 每帧置 true（只要有 pending），所以这里清掉不会
+			// 永久丢信号 —— 下一帧还在扩窗就会重新置上。
+			// 清在出口之外是必须的：只清某几条分支，正常路径（扩窗帧最常见）和
+			// skip/autoScroll 提前 return 都会把 true 留到下一帧，那一帧若因 Markdown 异步
+			// 长高把钉行挤出虚拟区，就会把「内容自己长高」误判成「正在扩窗插入」并补一次。
+			// 贴底（autoScroll）与 skip 本来就不该补偿，清标记正是结算这件事的写法。
+			const expanding = expandInsertedRef.current;
+			expandInsertedRef.current = false;
+			if (skipBrowsePinRef.current || autoScrollRef.current || sendScrollRef.current.isAnimating) return;
+			const pin = browsePinRef.current;
+			const timeline = timelineRef.current;
+			if (!timeline) return;
+			const currentTop = pin ? measurePinnedRowTop(timeline, pin.messageId) : null;
+			if (direction === "newer" && currentTop === null) {
+				pinViewportAfterPrepend(0);
+				browsePinRef.current = findBrowsePin(timeline);
+				browsePinFrozenRef.current = browsePinRef.current !== null;
+				pinFallbackHeightRef.current = timeline.scrollHeight;
+				return;
+			}
+			if (!pin) return;
+			const nextHeight = timeline.scrollHeight;
+			// 钉行不在 DOM（虚拟区外的行不渲染，扩窗分帧期间常见）：按容器高度差兜底。
+			// 必须放在 shouldCompensateBrowsePin 之前 —— 它在 currentViewportTop === null
+			// 时返回 false（browsePin.ts:shouldCompensateBrowsePin），放在后面就是死代码。
+			if (currentTop === null) {
+				const delta = resolvePinnedRowFallback({
+					expanding,
+					previousHeight: pinFallbackHeightRef.current,
+					nextHeight,
+					viewportHeight: timeline.clientHeight,
+				});
+				// 更新点必须在所有出口之前，否则 shouldCompensate 早退后高度基准停在很早的值，
+				// 下一次 null 会把已经补过的量再补一遍。
+				pinFallbackHeightRef.current = nextHeight;
+				if (delta !== null) pinViewportAfterPrepend(timeline.scrollTop + delta);
+				return;
+			}
 			pinFallbackHeightRef.current = nextHeight;
-			if (delta !== null) pinViewportAfterPrepend(timeline.scrollTop + delta);
-			return;
-		}
-		pinFallbackHeightRef.current = nextHeight;
-		if (
-			!shouldCompensateBrowsePin({
-				following: autoScrollRef.current,
-				currentViewportTop: currentTop,
-				expectedViewportTop: pin.expectedViewportTop,
-			})
-		) {
-			return;
-		}
-		pinViewportAfterPrepend(browsePinScrollTop(timeline.scrollTop, currentTop, pin.expectedViewportTop));
-		const after = measurePinnedRowTop(timeline, pin.messageId);
-		if (after !== null) {
-			browsePinRef.current = { messageId: pin.messageId, expectedViewportTop: after };
-		}
-	}, [pinViewportAfterPrepend]);
+			if (
+				!shouldCompensateBrowsePin({
+					following: autoScrollRef.current,
+					currentViewportTop: currentTop,
+					expectedViewportTop: pin.expectedViewportTop,
+				})
+			) {
+				return;
+			}
+			pinViewportAfterPrepend(browsePinScrollTop(timeline.scrollTop, currentTop, pin.expectedViewportTop));
+			const after = measurePinnedRowTop(timeline, pin.messageId);
+			if (after !== null) {
+				browsePinRef.current = { messageId: pin.messageId, expectedViewportTop: after };
+			}
+		},
+		[pinViewportAfterPrepend],
+	);
 
 	const setAutoScrollFromScroller = useCallback(
-		(following: boolean) => {
-			// 跳转事务进行中：不接受引擎的跟底上报（见 pendingJumpRef 注释）。
-			// 第三维是浏览 pin：跳转落位后目标行已在 DOM、没有 pendingJump，此时若不看 pin，
-			// 引擎在流式期间的 following=true 上报会把 autoScroll 拉回 true，下一帧就滚回底部（「跳了又弹回」）。
-			if (shouldIgnoreFollowReport(following, Boolean(pendingJumpRef.current), browsePinRef.current !== null)) return;
+		(following: boolean, userRelock = false) => {
+			// 普通跟随快照不能覆盖跳转或浏览钉。引擎确认读者主动回底后，才允许结束这些事务。
+			if (!userRelock && shouldIgnoreFollowReport(following, Boolean(pendingJumpRef.current), browsePinRef.current !== null)) return;
 			// stopScroll 的迟到 onFollowChange(false) 不得覆盖发送动画的恢复跟随。
 			if (sendScrollRef.current.isAnimating) return;
 			// 从历史浏览回到跟随时，先同步关闭旧浏览事务；不能等 autoScroll effect，
@@ -260,7 +272,19 @@ export function useTimelineScrollOwnership(options: TimelineScrollOwnershipOptio
 	const sendMessageId = sendMessage?.id;
 	useLayoutEffect(() => {
 		const baseline = sendMessageBaselineRef.current;
-		sendMessageBaselineRef.current = { ownerKey, messageId: sendMessageId, entryId: sendMessage?.entryId };
+		// 发送态用于区分「用户提交」和「读盘/投影填充历史」：部分单测沙箱会整体 stub
+		// ../atoms 后单独加载真实模块，缺这个 atom 时按「无在途发送」处理（生产恒存在）。
+		const sendState = sessionId && sessionSendStateByIdAtom != null ? store.get(sessionSendStateByIdAtom)[sessionId] : undefined;
+		const sendingRequestId = sendState && (sendState.status === "activating" || sendState.status === "sending") ? sendState.requestId : undefined;
+		const isCurrentPending = Boolean(sendMessage && (sendMessage.pending || sendMessage.id === sendingRequestId));
+		const nextLastConfirmedId = latestConfirmedUserMessageId(messages, sendingRequestId);
+		sendMessageBaselineRef.current = {
+			ownerKey,
+			messageId: sendMessageId,
+			entryId: sendMessage?.entryId,
+			pending: isCurrentPending,
+			lastConfirmedId: nextLastConfirmedId,
+		};
 		if (!baseline || baseline.ownerKey !== ownerKey) return;
 		// 用户关掉「发送消息后自动滚动到最新」：发送不动视口，也不登记挂起定位。
 		// baseline 仍照常推进（上面已写），否则重新打开开关后会把这条旧发送误判成新消息再拽一次。
@@ -272,22 +296,29 @@ export function useTimelineScrollOwnership(options: TimelineScrollOwnershipOptio
 			return;
 		}
 		const changed = Boolean(sendMessageId) && baseline.messageId !== sendMessageId;
-		// 预热激活后 pi 运行时首次全量 flush 会把磁盘页投影（_viewer-history-X）换成运行时投影
-		//（<agentId>-history-X）：同一条消息改写 id，不是一次新发送。若按 changed 触发发送定位，
-		// 历史会话在输入框打字预热时会整页跳动到末条消息再回底。新旧两侧都有 entryId 且相等
-		// 才判等：乐观气泡无 entryId、无 entryId 的后端（DSH 等）保持原 changed 语义。
-		const reprojectedSameMessage = sendMessageId !== undefined && Boolean(changed) && baseline.entryId !== undefined && sendMessage?.entryId !== undefined && baseline.entryId === sendMessage.entryId;
-		if (reprojectedSameMessage) {
-			// 只把既有定位/挂起状态迁到新 id，不触发 pin、不登记新挂起。
-			if (positionedSendMessageRef.current === baseline.messageId) positionedSendMessageRef.current = sendMessageId;
+		// 重投影同 entryId / 乐观气泡被后端确认换 id：只迁移追踪目标，避免垫片失联冻结；
+		// 乐观气泡被回滚或追踪目标消失：清掉孤儿垫片（纯策略见 sendScroll.ts）。
+		const transition = resolveSendBaselineTransition({
+			baseline,
+			nextMessageId: sendMessageId,
+			nextEntryId: sendMessage?.entryId,
+			nextPending: isCurrentPending,
+			isTrackingBaseline: sendScrollRef.current.isTracking(baseline.messageId),
+			baselineStillInMessages: Boolean(baseline.messageId) && messages.some((message) => message.id === baseline.messageId),
+		});
+		if (transition.kind === "rebind") {
+			if (positionedSendMessageRef.current === transition.previousId) positionedSendMessageRef.current = transition.nextId;
 			const pending = pendingSendScrollRef.current;
-			if (pending?.ownerKey === ownerKey && pending.messageId === baseline.messageId) pending.messageId = sendMessageId;
+			if (pending?.ownerKey === ownerKey && pending.messageId === transition.previousId) pending.messageId = transition.nextId;
+			sendScrollRef.current.rebindMessage(transition.previousId, transition.nextId);
 			return;
 		}
-		// 发送态用于区分「用户提交」和「读盘/投影填充历史」：部分单测沙箱会整体 stub
-		// ../atoms 后单独加载真实模块，缺这个 atom 时按「无在途发送」处理（生产恒存在）。
-		const sendState = sessionId && sessionSendStateByIdAtom != null ? store.get(sessionSendStateByIdAtom)[sessionId] : undefined;
-		const sendingRequestId = sendState && (sendState.status === "activating" || sendState.status === "sending") ? sendState.requestId : undefined;
+		if (transition.kind === "reset") {
+			if (positionedSendMessageRef.current === transition.previousId) positionedSendMessageRef.current = undefined;
+			const pending = pendingSendScrollRef.current;
+			if (pending?.ownerKey === ownerKey && pending.messageId === transition.previousId) pendingSendScrollRef.current = undefined;
+			if (sendScrollRef.current.isTracking(transition.previousId)) sendScrollRef.current.reset();
+		}
 		if (restorePhase !== "complete") {
 			// 恢复/激活期间的用户提交暂存，恢复完成后补定位（DSH 新会话首发就走这条窗口）。
 			// 仅在发送态 in-flight 时登记：读盘/投影填充历史也会改变末条 user id，
@@ -313,7 +344,10 @@ export function useTimelineScrollOwnership(options: TimelineScrollOwnershipOptio
 		// 无历史锚点的面板挂载时乐观气泡已在缓存（如引导页首发）：此前的 id 变化没人观察到，
 		// 但发送态仍 in-flight 且 requestId 就是这条 user 消息，恢复完成后补一次定位。
 		const submissionMatches = !restoreAnchor && sendingRequestId === sendMessageId && !changed;
-		if (!changed && !pendingMatches && !submissionMatches) {
+		// 替换文件页也会改变最后一条 user id；
+		// 仅匹配的提交可启动发送动画并重新取得跟随所有权。
+		const submittedChange = changed && sendingRequestId === sendMessageId;
+		if (!submittedChange && !pendingMatches && !submissionMatches) {
 			if (pending?.ownerKey === ownerKey) pendingSendScrollRef.current = undefined;
 			return;
 		}

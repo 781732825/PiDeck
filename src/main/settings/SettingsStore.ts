@@ -5,12 +5,14 @@ import { join } from "node:path";
 import { ipcChannels } from "../../shared/ipc";
 import { APP_DISPLAY_NAME_MAX_LENGTH, CUSTOM_LOGO_DATA_URL_MAX_LENGTH } from "../../shared/types/settings";
 import { DEFAULT_IMAGE_GEN_OUTPUT_FORMAT, DEFAULT_IMAGE_GEN_SIZE, DEFAULT_IMAGE_GEN_WATERMARK, parseImageGenOutputFormat, parseImageGenSize, parseImageGenWatermark } from "../../shared/imageGenParams";
+import { DEFAULT_RECENT_PAGE_SIZE, DEFAULT_SESSION_PAGE_SIZE, normalizeSidebarPageSize } from "../../shared/sidebarPaging";
 import { createDefaultExternalEditorSettings, createDefaultSoundAlertSettings, DEFAULT_PET_SCALE, DEFAULT_TOAST_DURATION_MS, TOAST_DURATION_STICKY_MS, normalizeSoundAlertSettings, type AppSettings, type TerminalConfirmCloseMode, type TerminalCursorStyle, type TerminalThemeId } from "../../shared/types";
 import { normalizePinnedSessionIds } from "../../shared/pinnedSessions";
 import { normalizeSessionSortMode } from "../../shared/sessionSort";
 import { normalizeProjectSortMode } from "../../shared/projectSort";
 import { normalizeHiddenModules } from "../../shared/hiddenModules";
 import { normalizeHiddenComposerFeatures } from "../../shared/composerFeatures";
+import { normalizeHiddenComposerMetrics } from "../../shared/composerMetrics";
 import { parseBusySendDelivery } from "../../shared/busySendDelivery";
 import { parseSessionStatusPlacement } from "../../shared/sessionStatusPlacement";
 import { normalizeTpsDisplayMode } from "../../shared/tps";
@@ -165,6 +167,14 @@ const defaultSettings: AppSettings = {
 	scratchPadScope: "project",
 	// 侧栏分组标题栏冻结默认关闭：保持历史行为（标题随列表滚走），用户可在设置里开启
 	sidebarStickyGroupHeaders: false,
+	// 侧栏滚动条默认显示：长列表需要能拖动；关掉等于恢复旧观感（只有滚轮）
+	sidebarShowScrollbar: true,
+	// 会话列表展开步长默认 5：侧栏没有虚拟列表，一次渲染几百行会卡；0 = 全部
+	sidebarSessionPageSize: DEFAULT_SESSION_PAGE_SIZE,
+	// 活动页「最近会话」步长默认 10（与旧行为一致）；0 = 全部
+	sidebarRecentPageSize: DEFAULT_RECENT_PAGE_SIZE,
+	// 新项目默认追加到末尾：历史行为，改成 top 时新添加的项目插到列表最前
+	newProjectPosition: "bottom",
 	// 默认开启：标题由当前 pi 模型异步生成，侧栏不再全是「新会话」；
 	// 会额外消耗一次模型调用和少量 token，设置说明已写明，用户可随时关闭。
 	autoSessionTitle: true,
@@ -221,8 +231,8 @@ Gitmoji 对应关系：
 	showThinking: readPiAgentShowThinking() ?? true,
 	// 流式对话设置：默认自动展开中间过程（思考/工具详情随最新轮流式展开）。
 	expandInterimDuringStream: true,
-	// 过程组显示默认开启：连续思考/工具调用合并成过程组，设置里可随时关回平铺显示。
-	processGroupDisplay: true,
+	// 最新过程组默认不自动展开：组头已报「正在…」与实时详情，说明里可一键改为自动跟进。
+	expandLatestProcessGroup: false,
 	showDevTools: false,
 	developerDiagnostics: false,
 	// 默认关闭 Chromium 沙箱：与历史 Windows no-sandbox 兼容策略一致
@@ -320,6 +330,7 @@ Gitmoji 对应关系：
 	hiddenModules: [],
 	// 输入框功能入口默认全显示（清单见 shared/composerFeatures.ts）
 	hiddenComposerFeatures: [],
+	hiddenComposerMetrics: [],
 	// 供应商卡片自定义顺序：空数组 = 未自定义，按配置原序展示
 	providerOrder: [],
 	dshProviderOrder: [],
@@ -514,12 +525,16 @@ function stripShowThinking(settings: AppSettings): Omit<AppSettings, "showThinki
 	return persistable;
 }
 
+type SettingsPatch = Partial<AppSettings>;
+type SettingsChange = (current: Readonly<AppSettings>) => SettingsPatch | undefined;
+export type SettingsCommit = { previous: AppSettings; settings: AppSettings };
+
 export class SettingsStore {
 	private readonly filePath = desktopSettingsPath();
 	private settings: AppSettings = { ...defaultSettings };
 
 	/** 保存串行链：迁移钩子与 IPC 快速连续 update 不得交叉写同一文件（撕裂/乱序）。 */
-	private saveChain: Promise<void> = Promise.resolve();
+	private saveChain: Promise<SettingsCommit | void> = Promise.resolve();
 
 	async load() {
 		// 主文件解析失败（撕裂写/外部改坏）时回退上一次原子保存留下的 .bak：
@@ -544,6 +559,13 @@ export class SettingsStore {
 			this.settings.themeStyle = appearance.themeStyle;
 			this.settings.themePalette = appearance.themePalette;
 			delete this.settings.themeSkin;
+			// 兼容清理：过程组已转正为唯一展示方式（平铺渲染下线），旧 settings.json 里的
+			// processGroupDisplay 开关字段直接丢弃，不再回读、也不会被后续保存写回。
+			delete (this.settings as AppSettings & { processGroupDisplay?: unknown }).processGroupDisplay;
+			// 最新过程组自动展开开关：旧配置缺字段/脏值回落 false（默认全部折叠）。
+			if (typeof this.settings.expandLatestProcessGroup !== "boolean") {
+				this.settings.expandLatestProcessGroup = defaultSettings.expandLatestProcessGroup;
+			}
 			// 新增布尔开关按旧 settings.json 的缺省/脏数据回落，避免字符串值让 UI 或 pi env 误判。
 			if (typeof this.settings.autoSessionTitle !== "boolean") {
 				this.settings.autoSessionTitle = defaultSettings.autoSessionTitle;
@@ -551,6 +573,18 @@ export class SettingsStore {
 			// 侧栏分组标题栏冻结开关同理：旧配置缺字段/脏值回落 false（默认关闭 = 历史行为）。
 			if (typeof this.settings.sidebarStickyGroupHeaders !== "boolean") {
 				this.settings.sidebarStickyGroupHeaders = defaultSettings.sidebarStickyGroupHeaders;
+			}
+			// 侧栏滚动条开关同理：旧配置缺字段/脏值回落 true（显示 = 可拖动，避免长列表只能滚轮）。
+			if (typeof this.settings.sidebarShowScrollbar !== "boolean") {
+				this.settings.sidebarShowScrollbar = defaultSettings.sidebarShowScrollbar;
+			}
+			// 会话列表展开步长：非数字/越界夹回可用区间，0 保留（= 一次展开全部）。
+			this.settings.sidebarSessionPageSize = normalizeSidebarPageSize(this.settings.sidebarSessionPageSize, DEFAULT_SESSION_PAGE_SIZE);
+			// 活动页「最近会话」步长同理。
+			this.settings.sidebarRecentPageSize = normalizeSidebarPageSize(this.settings.sidebarRecentPageSize, DEFAULT_RECENT_PAGE_SIZE);
+			// 新项目插入位置只认两个枚举；缺字段/脏值回落 bottom（历史行为）。
+			if (this.settings.newProjectPosition !== "top" && this.settings.newProjectPosition !== "bottom") {
+				this.settings.newProjectPosition = defaultSettings.newProjectPosition;
 			}
 			// 代码块换行开关同理：旧配置缺字段/脏值回落 false（默认横滚 = 历史行为）。
 			if (typeof this.settings.codeBlockWordWrap !== "boolean") {
@@ -700,6 +734,7 @@ export class SettingsStore {
 			this.settings.hiddenModules = normalizeHiddenModules(parsed.hiddenModules);
 			// 输入框功能入口同规则清洗（与 hiddenModules 共用实现）。
 			this.settings.hiddenComposerFeatures = normalizeHiddenComposerFeatures(parsed.hiddenComposerFeatures);
+			this.settings.hiddenComposerMetrics = normalizeHiddenComposerMetrics(parsed.hiddenComposerMetrics);
 			// 合并基准（#433/#501）：只取「磁盘原文里、内存当前有有效值」的键——归一化把某个键
 			// 判成 undefined 时它不进基准，磁盘上的手工值就不会被当成「用户清空」而删掉；
 			// 内存里新增的默认键也不进基准，于是首个写盘仍会把它们补进文件。后面的迁移
@@ -722,7 +757,7 @@ export class SettingsStore {
 		setConfiguredGitPath(this.settings.gitExecutablePath);
 		// 每次启动都校准安装类型：Windows 便携版由 electron-builder 注入运行时环境变量,
 		// 该信号比旧 settings 更可信,可修正用户从安装版/旧版本迁移后残留的 installed 记录。
-		await this.detectAndSaveInstallationType();
+		await this.detectAndSaveInstallationType().catch(() => undefined);
 		this.applyMenu();
 		return this.get();
 	}
@@ -815,7 +850,19 @@ export class SettingsStore {
 		return { ...this.settings };
 	}
 
-	async update(patch: Partial<AppSettings>) {
+	async update(patch: SettingsPatch | SettingsChange) {
+		return (await this.updateWithPrevious(patch)).settings;
+	}
+
+	/** 同一窗口共享提交结果，供 IPC 针对实际提交前后的快照执行副作用。 */
+	updateWithPrevious(patch: SettingsPatch | SettingsChange): Promise<SettingsCommit> {
+		return this.save((current) => {
+			const change = typeof patch === "function" ? patch(current) : patch;
+			return change && this.normalizePatch(current, change);
+		});
+	}
+
+	private normalizePatch(current: Readonly<AppSettings>, patch: SettingsPatch): SettingsPatch | undefined {
 		// showThinking 完全由 pi agent 的 hideThinkingBlock 控制，不允许通过桌面设置修改
 		// remoteProjectTrust 同属「不能让通用设置补丁碰」的一段：它决定远端项目 `.pi` 资源是否执行，
 		// 写入必须走远端 trust 域（它持有 pin 事实与 key 计算），见 replaceRemoteProjectTrust。
@@ -853,9 +900,33 @@ export class SettingsStore {
 		if ("reduceMotion" in safePatch && typeof safePatch.reduceMotion !== "boolean") {
 			delete safePatch.reduceMotion;
 		}
+		// 最新过程组自动展开开关：只接受布尔值，脏值不落盘（否则组体会被真值字符串撑开）。
+		if ("expandLatestProcessGroup" in safePatch && typeof safePatch.expandLatestProcessGroup !== "boolean") {
+			delete safePatch.expandLatestProcessGroup;
+		}
 		// 侧栏分组标题栏冻结开关同理：只接受布尔值，脏值不落盘。
 		if ("sidebarStickyGroupHeaders" in safePatch && typeof safePatch.sidebarStickyGroupHeaders !== "boolean") {
 			delete safePatch.sidebarStickyGroupHeaders;
+		}
+		// 侧栏滚动条开关同理：只接受布尔值，脏值不落盘（“false”字符串会被误判为开）。
+		if ("sidebarShowScrollbar" in safePatch && typeof safePatch.sidebarShowScrollbar !== "boolean") {
+			delete safePatch.sidebarShowScrollbar;
+		}
+		// 会话列表展开步长：只接受有限数字并夹到 0…500（0 = 全部）；其余脏值不落盘。
+		if ("sidebarSessionPageSize" in safePatch) {
+			const size = safePatch.sidebarSessionPageSize;
+			if (typeof size !== "number" || !Number.isFinite(size)) delete safePatch.sidebarSessionPageSize;
+			else safePatch.sidebarSessionPageSize = normalizeSidebarPageSize(size, DEFAULT_SESSION_PAGE_SIZE);
+		}
+		// 活动页「最近会话」步长：同样只接受有限数字并夹到 0…500（0 = 全部）。
+		if ("sidebarRecentPageSize" in safePatch) {
+			const size = safePatch.sidebarRecentPageSize;
+			if (typeof size !== "number" || !Number.isFinite(size)) delete safePatch.sidebarRecentPageSize;
+			else safePatch.sidebarRecentPageSize = normalizeSidebarPageSize(size, DEFAULT_RECENT_PAGE_SIZE);
+		}
+		// 新项目插入位置：只接受两个已知枚举，非法 IPC 入参保留原设置。
+		if ("newProjectPosition" in safePatch && safePatch.newProjectPosition !== "top" && safePatch.newProjectPosition !== "bottom") {
+			delete safePatch.newProjectPosition;
 		}
 		// 「用户是否手动选过后端」是安全阀：非布尔值不能写进去，否则自动选择可能被意外锁死或反复改写。
 		// （后端枚举本身沿用既有写法不做白名单，避免与 AgentBackend 未来扩展不一致。）
@@ -992,7 +1063,7 @@ export class SettingsStore {
 			} else {
 				delete safePatch.lastUsedModel;
 			}
-			const prev = this.settings.lastUsedModel;
+			const prev = current.lastUsedModel;
 			const next = safePatch.lastUsedModel;
 			if (!next || (prev && prev.provider === next.provider && prev.modelId === next.modelId)) {
 				// 值相同（含非法被丢弃）则从本次 patch 中剔除，避免无意义写盘与审计刷屏；
@@ -1016,7 +1087,7 @@ export class SettingsStore {
 					}
 				}
 			}
-			const prev = this.settings.recentProviders ?? [];
+			const prev = current.recentProviders ?? [];
 			const unchanged = cleaned.length === prev.length && cleaned.every((item, index) => item === prev[index]);
 			if (unchanged) delete safePatch.recentProviders;
 			else safePatch.recentProviders = cleaned;
@@ -1038,14 +1109,10 @@ export class SettingsStore {
 					}
 				}
 			}
-			const prev = this.settings[orderKey] ?? [];
+			const prev = current[orderKey] ?? [];
 			const unchanged = cleaned.length === prev.length && cleaned.every((item, index) => item === prev[index]);
 			if (unchanged) delete safePatch[orderKey];
 			else safePatch[orderKey] = cleaned;
-		}
-		// 所有字段都被去重剔除后没有可写内容：直接返回，避免空 patch 仍触发一次写盘。
-		if (Object.keys(safePatch).length === 0) {
-			return this.get();
 		}
 		// 忙碌时投递行为来自渲染层，非法值丢掉，避免发送链路带着坏语义。
 		if ("busySendDelivery" in safePatch) {
@@ -1064,6 +1131,9 @@ export class SettingsStore {
 		// 输入框功能入口清单同规则消毒（与 hiddenModules 共用实现）。
 		if ("hiddenComposerFeatures" in safePatch) {
 			safePatch.hiddenComposerFeatures = normalizeHiddenComposerFeatures(safePatch.hiddenComposerFeatures);
+		}
+		if ("hiddenComposerMetrics" in safePatch) {
+			safePatch.hiddenComposerMetrics = normalizeHiddenComposerMetrics(safePatch.hiddenComposerMetrics);
 		}
 		// 声音提醒来自渲染层，入参不可信：缺字段/非法引用/越界音量一律回落默认。
 		if ("soundAlert" in safePatch) {
@@ -1139,50 +1209,41 @@ export class SettingsStore {
 		sanitizeWebRemoteSettingsPatch(safePatch);
 		// 自定义增强模板来自渲染层，入参不可信；归一规则与读盘同源（shared/enhanceSystemPrompt）。
 		applyEnhanceSystemPromptPatch(safePatch);
-		this.settings = { ...this.settings, ...safePatch };
 		// 生图字段来自渲染层，非法值丢掉，避免下次请求带坏 size/watermark。
 		if ("imageGenSize" in safePatch) {
-			this.settings.imageGenSize = parseImageGenSize(this.settings.imageGenSize) ?? DEFAULT_IMAGE_GEN_SIZE;
+			safePatch.imageGenSize = parseImageGenSize(safePatch.imageGenSize) ?? DEFAULT_IMAGE_GEN_SIZE;
 		}
 		if ("imageGenWatermark" in safePatch) {
-			this.settings.imageGenWatermark = parseImageGenWatermark(this.settings.imageGenWatermark, DEFAULT_IMAGE_GEN_WATERMARK);
+			safePatch.imageGenWatermark = parseImageGenWatermark(safePatch.imageGenWatermark, DEFAULT_IMAGE_GEN_WATERMARK);
 		}
 		if ("imageGenOutputFormat" in safePatch) {
-			this.settings.imageGenOutputFormat = parseImageGenOutputFormat(this.settings.imageGenOutputFormat) ?? DEFAULT_IMAGE_GEN_OUTPUT_FORMAT;
+			safePatch.imageGenOutputFormat = parseImageGenOutputFormat(safePatch.imageGenOutputFormat) ?? DEFAULT_IMAGE_GEN_OUTPUT_FORMAT;
 		}
 		// 增强模型来自渲染层，入参不可信：非合法形态一律归一为 null（跟随会话模型）。
 		if ("enhanceModel" in safePatch) {
-			this.settings.enhanceModel = normalizeEnhanceModel(this.settings.enhanceModel);
+			safePatch.enhanceModel = normalizeEnhanceModel(safePatch.enhanceModel);
 		}
 		// 上下文会发送给所选供应商：脏值不能隐式打开。
 		if ("enhanceIncludeContext" in safePatch) {
-			this.settings.enhanceIncludeContext = safePatch.enhanceIncludeContext === true;
-		}
-		// 输入预测开关同样只认布尔语义：非 false 的脏值不改变当前设置。
-		if ("promptSuggestionEnabled" in safePatch && typeof safePatch.promptSuggestionEnabled === "boolean") {
-			this.settings.promptSuggestionEnabled = safePatch.promptSuggestionEnabled;
+			safePatch.enhanceIncludeContext = safePatch.enhanceIncludeContext === true;
 		}
 		// 预测模型同增强模型：入参不可信，非法形态一律归一为 null（跟随会话模型）。
 		if ("promptSuggestionModel" in safePatch) {
-			this.settings.promptSuggestionModel = normalizeEnhanceModel(this.settings.promptSuggestionModel);
+			safePatch.promptSuggestionModel = normalizeEnhanceModel(safePatch.promptSuggestionModel);
 		}
 		if ("theme" in safePatch) {
-			this.settings.theme = this.normalizeThemeMode(this.settings.theme);
+			safePatch.theme = this.normalizeThemeMode(safePatch.theme ?? "system");
 		}
 		if ("theme" in safePatch || "themeScheduleLightStart" in safePatch || "themeScheduleDarkStart" in safePatch) {
 			const schedule = normalizeThemeSchedule({
-				lightStart: this.settings.themeScheduleLightStart,
-				darkStart: this.settings.themeScheduleDarkStart,
+				lightStart: "themeScheduleLightStart" in safePatch ? safePatch.themeScheduleLightStart : current.themeScheduleLightStart,
+				darkStart: "themeScheduleDarkStart" in safePatch ? safePatch.themeScheduleDarkStart : current.themeScheduleDarkStart,
 			});
-			this.settings.themeScheduleLightStart = schedule.lightStart;
-			this.settings.themeScheduleDarkStart = schedule.darkStart;
+			safePatch.themeScheduleLightStart = schedule.lightStart;
+			safePatch.themeScheduleDarkStart = schedule.darkStart;
 		}
-		await this.save();
-		this.applyMenu();
-		// 配置变更审计（统一在此留痕，覆盖 IPC 与 pet/extension/editors 等所有直写路径）：
-		// 只记变更的 key 列表，不记值——避免 proxyUrl 等敏感内容落盘；值变更回查用 save 前的内存态
-		void getAppLogger()?.info("settings", "Settings updated", { keys: Object.keys(safePatch) });
-		return this.get();
+		// 所有字段都被去重剔除后没有可写内容，整批为空时跳过写盘。
+		return Object.keys(safePatch).length ? safePatch : undefined;
 	}
 
 	/**
@@ -1194,8 +1255,8 @@ export class SettingsStore {
 	 * （只信形状，不信来源），并立即落盘（决策要跨重启、撤销要马上生效）。
 	 */
 	async replaceRemoteProjectTrust(records: unknown): Promise<void> {
-		this.settings.remoteProjectTrust = normalizeRemoteProjectTrustRecords(records);
-		await this.save();
+		const remoteProjectTrust = normalizeRemoteProjectTrustRecords(records);
+		await this.save(() => ({ remoteProjectTrust }));
 	}
 
 	/** 规范化按供应商代理白名单：去重、去空白、过滤非字符串。 */
@@ -1249,68 +1310,67 @@ export class SettingsStore {
 		}
 	}
 
-	/**
-	/**
-	 * 写盘尾随合并窗口（2027-02 性能审计）：面板宽度拖拽等高频 update（渲染层 160ms
-	 * 防抖之后仍可达每秒数轮）原先每次都全量 stringify + 写 tmp + 复制 .bak + rename
-	 * ≈ 3×文件体积/次——带 1.5MB 自定义 logo 的用户拖拽期间 ~18MB/s 持续写盘。
-	 *
-	 * 合并模型：单一在途窗口 + 等待者集合。窗口内的所有 update 共享一次 writeAtomic，
-	 * 每个调用者（await update()）在这次落盘完成后一起结算；窗口未到期时新到的 update
-	 * 只是标记「有新内容」并入同一窗口（窗口起点固定，最多 150ms 延迟）。退出路径经
-	 * quitCleanup 的 flushPendingSave 立即落盘。
-	 */
+	/** 同一 150ms 窗口共享一次原子写与一个结果；flush 可立即关闭窗口。 */
 	private static readonly SAVE_DEBOUNCE_MS = 150;
-	/** 有待落盘内容（窗口到期/flush 时据此决定是否真的写盘）。 */
-	private saveQueued = false;
-	private saveTimer: NodeJS.Timeout | null = null;
-	private saveWaiters: Array<() => void> = [];
+	private pendingSave: { changes: SettingsChange[]; start: () => void; timer: NodeJS.Timeout; result: Promise<SettingsCommit> } | null = null;
+	private retryCommittedOnFlush = false;
 
-	/** 立即执行一轮「落盘在途内容并结算全部等待者」（窗口到期与 flush 共用）。 */
 	private firePendingSave(): void {
-		if (!this.saveQueued) return;
-		this.saveQueued = false;
-		const waiters = this.saveWaiters;
-		this.saveWaiters = [];
-		// 串行化：把每次写盘接到上一次之后，避免并发 update 的 writeFile 交叉撕裂
-		//（迁移钩子的 fire-and-forget save 与 IPC 快速连续 update 会并发触发）。
-		const run = this.saveChain
-			.catch(() => undefined)
-			.then(() => this.writeAtomic())
-			.then(
-				() => {
-					for (const settle of waiters) settle();
-				},
-				() => {
-					for (const settle of waiters) settle();
-				},
-			);
-		this.saveChain = run;
+		const batch = this.pendingSave;
+		if (!batch) return;
+		this.pendingSave = null;
+		clearTimeout(batch.timer);
+		batch.start();
 	}
 
-	private save(): Promise<void> {
-		this.saveQueued = true;
-		if (this.saveTimer === null) {
-			const timer = setTimeout(() => {
-				this.saveTimer = null;
-				this.firePendingSave();
-			}, SettingsStore.SAVE_DEBOUNCE_MS);
-			this.saveTimer = timer;
+	/** 队列只保存变更。前一批写失败时，下一批仍从最后成功的设置合并。空补丁用于持久化启动迁移。 */
+	private save(change: SettingsChange = () => ({})): Promise<SettingsCommit> {
+		if (!this.pendingSave) {
+			const changes: SettingsChange[] = [];
+			let start!: () => void;
+			const ready = new Promise<void>((resolve) => {
+				start = resolve;
+			});
+			const result = Promise.all([ready, this.saveChain.catch(() => undefined)]).then(() => this.commitChanges(changes));
+			this.saveChain = result;
+			this.retryCommittedOnFlush = false;
+			void result.catch((error) => {
+				if (this.saveChain === result) this.retryCommittedOnFlush = true;
+				void getAppLogger()?.warn("settings", "Settings write failed", { error: String(error) });
+			});
+			const timer = setTimeout(() => this.firePendingSave(), SettingsStore.SAVE_DEBOUNCE_MS);
 			timer.unref?.();
+			this.pendingSave = { changes, start, timer, result };
 		}
-		return new Promise<void>((resolve) => {
-			this.saveWaiters.push(resolve);
-		});
+		this.pendingSave.changes.push(change);
+		return this.pendingSave.result;
 	}
 
-	/** 立即落盘在途的合并窗口（quitCleanup 与备份/pre-restore 调用；无在途时等既有链收尾）。 */
-	flushPendingSave(): Promise<void> {
-		if (this.saveTimer !== null) {
-			clearTimeout(this.saveTimer);
-			this.saveTimer = null;
-			this.firePendingSave();
+	private async commitChanges(changes: SettingsChange[]): Promise<SettingsCommit> {
+		const previous = this.get();
+		let next = this.settings;
+		const safePatch: SettingsPatch = Object.create(null);
+		for (const change of changes) {
+			const patch = change(next);
+			if (!patch) continue;
+			Object.assign(safePatch, patch);
+			next = { ...next, ...patch };
 		}
-		return this.saveChain.catch(() => undefined);
+		if (next !== this.settings) {
+			await this.writeAtomic(next);
+			this.settings = next;
+			this.applyMenu();
+			// 审计只记已提交的键，代理 URL 等值不进日志。
+			void getAppLogger()?.info("settings", "Settings updated", { keys: Object.keys(safePatch) });
+		}
+		return { previous, settings: this.get() };
+	}
+
+	/** 失败补丁已退回调用方；单独 flush 只重写已提交快照，避免绕过 IPC 的运行时副作用。 */
+	flushPendingSave(): Promise<void> {
+		if (this.retryCommittedOnFlush) this.save();
+		this.firePendingSave();
+		return this.saveChain.then(() => undefined);
 	}
 
 	/** 上次成功落盘的序列化内容：.bak 只在内容真正变化时复制（去重高频写）。 */
@@ -1324,10 +1384,10 @@ export class SettingsStore {
 	 */
 	private lastPersistedMemoryJson: string | null = null;
 
-	private async writeAtomic(): Promise<void> {
+	private async writeAtomic(snapshot: AppSettings): Promise<void> {
 		await mkdir(app.getPath("userData"), { recursive: true });
 		// showThinking 由 pi agent 的 hideThinkingBlock 决定，不持久化到桌面 settings.json
-		const persistable = stripShowThinking(this.settings);
+		const persistable = stripShowThinking(snapshot);
 		const tmpPath = `${this.filePath}.tmp`;
 		const json = await this.resolveJsonToPersist(persistable);
 		await writeFile(tmpPath, json, "utf8");
@@ -1422,8 +1482,7 @@ export class SettingsStore {
 
 		if (this.settings.installationType === installationType) return;
 
-		this.settings.installationType = installationType;
-		await this.save();
+		await this.save(() => ({ installationType }));
 	}
 }
 

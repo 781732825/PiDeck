@@ -1,6 +1,7 @@
 import type { RefObject } from "react";
 import type { ChatMessage } from "../../../../../shared/types";
 import type { MessageScrollerScrollApi } from "../../../components/agents/message-scroller";
+import type { ScrollIntentSource, ScrollUserIntent } from "../../../lib/stick-to-bottom";
 
 /**
  * 时间线控制器对外契约（2026-12 从 useSessionTimelineController 提出）。
@@ -22,6 +23,9 @@ export type SessionTimelineController = {
 	loadMoreError: string | null;
 	/** 补页后保持当前视口（新历史只出现在上方）。所有入口统一，不再有「新页直接出现」的跳动。 */
 	loadMoreMessages: (source?: "scroll" | "button" | "backfill") => void;
+	/** 有界窗口的更新方向续页状态；仅在文件仍有更新行时为真。 */
+	hasNewerMessages: boolean;
+	loadNewerMessages: () => void;
 	/** 标记一次程序化滚动（turn 窗口展开补偿等组件内补偿用），抑制历史意图消费。
 	 *  durationMs > 0 时按时间窗口抑制（连续 smooth scroll 会派发多个 scroll 事件）。 */
 	markProgrammaticScroll: (durationMs?: number) => void;
@@ -51,9 +55,9 @@ export type SessionTimelineController = {
 	/**
 	 * 引擎上报的用户滚动意图（wheel/触摸/滚动条真实输入）：
 	 * 近顶部自动扩窗/预取只消费该意图，布局 resize/clamp 不算用户上滑。
-	 * source 区分真实输入与 scroll 派生：只有真实输入才终止在途定位动画。
+	 * 真实输入可终止在途定位动画，引擎确认回到尾部时还会结束历史浏览。
 	 */
-	setUserScrollIntent: (intent: "up" | "down", source?: "scroll" | "input") => void;
+	setUserScrollIntent: (intent: ScrollUserIntent, source?: ScrollIntentSource) => void;
 	/** 新 run 开始（busy 边沿）：旧实现用来取消完结定位动画；现已删除该动画，
 	 *  保留同签名避免外部调用处崩溃。 */
 	cancelSettledRepositionForNewRun: () => void;
@@ -77,22 +81,14 @@ export type SessionTimelineController = {
 	 * SessionView 用它在历史会话加载期仍挂底部 composer，避免 1 面板 Group 吃到 2 值布局缓存。
 	 */
 	isSurfaceLoading: boolean;
-	/**
-	/**
-	 * 需要「整表真实渲染」的时机（三处，同一套机制）：
-	 * 1. 恢复锚点 / 挂起跳转在途 —— 这两条路径按 [data-message-id] 查 DOM；
-	 * 2. 顶部插入（扩窗 / 数据翻页）在途 —— 插入会把视口里的行推走、被虚拟化卸载，
-	 *    之后 pinBrowseRow 拿不到 currentTop，补不了位移（用户看到内容跳一下）；
-	 * 3. 多选导出（渲染层自己的 state，不在这里）。
-	 * 虚拟区外的行不在 DOM 里，上述场景必须整表挂载。
-	 */
+	/** 仅初次恢复视口时阻止虚拟化；多选导出自行管理渲染策略。 */
 	navBlockingVirtualization: boolean;
 	/** 当前钉住行的 messageId（浏览态）；无钉行时为 null。读 ref，不触发渲染。 */
 	readPinnedMessageId: () => string | null;
+	/** 跳转锚点（state）：窗口依它切到目标轮，ref 变化不会触发渲染。 */
+	jumpAnchorMessageId: string | null;
 	/** 跳转在途：贴底跟随的窗口压缩要让位，否则流式期间目标轮挂不上。 */
 	jumpPending: boolean;
-	/** 顶部插入收尾：渲染层做完 pin 补偿后调用，解除整表渲染。 */
-	endPrependSolid: () => void;
 	/** 本栏粘住的空会话：预热写 filePath/dshSessionId 后仍不闪历史骨架。 */
 	knownEmpty: boolean;
 	/**

@@ -14,10 +14,17 @@
 |---|---|---|
 | `pi` | stdio JSON-RPC（`AgentManager` ↔ pi 子进程） | 会话/工具/模型/会话文件全部由 pi 负责 |
 | `dsh` | 内置 DSH host（`src/main/dsh/`，进程内 handler + 可选 runner node sidecar） | DSH runtime 随包分发，版本由 `sync:dsh-version` 对齐 |
-| `acp` | stdio NDJSON JSON-RPC 到外部 CLI（`src/main/acp/AcpConnection.ts`） | 只做协议适配与会话投影，不实现 Agent 行为 |
+| `acp` | 外部 CLI 的 stdio NDJSON：ACP v1，或显式选择 Codex App Server 原生协议 | 只做协议适配与会话投影，不实现 Agent 行为 |
 | `imagegen` / `videogen` | PiDeck 自有生成链路 + 供应商 API | 产物落 `userData/imagegen`，见 `docs/maintenance-domains.md` §生图 |
 
 - **会话是唯一一等公民**：`SessionRecord.id` 跨重启稳定；`agentId` 只表示当前子进程；runtime 命令与事件必须带 `sessionId + agentId + runtimeGeneration`，旧 generation 的迟到结果一律拒绝（`SessionRuntimeCoordinator`）。
+
+### 外部 CLI 的原生协议
+
+- `AcpToolConfig.protocol` 缺省为 `acp`；`codex-app-server` 明确选择 `src/main/codex/`，不按命令名猜协议，不经过 `codex-acp`。两者复用 `AcpSessionConnection` 窄接口、进程生命周期和会话投影，catalog 仍保存 `backend=acp` 与工具 id。
+- Codex 预设只运行用户安装的 `codex app-server`；不打包、下载或托管升级 CLI，不读取/改写其凭据、`CODEX_HOME` 或全局配置。握手使用上游 Codex CLI 客户端标识 `codex_cli_rs`（标题 `Codex CLI`），不发送 PiDeck 标识。模型目录从原生 `model/list` 读取；未主动选择时保留 CLI 的模型、思考与审批默认值。
+- Codex 线上帧不带 `jsonrpc` 字段：`initialize → initialized → thread/start|resume → turn/start`；回合只由匹配的 `turn/completed` 收口，停止发送 `turn/interrupt` 请求。原生审批按线程/回合隔离并复用现有审批 UI，未知请求不自动授权。
+- Codex 只声明已实现的流式消息、思考/工具投影、线程恢复、模型/思考档及只读/询问/全放行档位；不伪装支持 ACP 的任意命令、热重载或宿主 MCP 注入，MCP 仍由用户自己的 Codex 配置管理。
 
 ### 远端（SSH）会话的发现与身份
 
@@ -36,6 +43,11 @@
   否则界面只能显示 `(error)`；身份类稳定码经 `remoteSessionCopy.ts` 给可读文案。
 - **未知进程环境仍不可知**：`PI_CODING_AGENT_SESSION_DIR` / `--session-dir` 指走的会话文件会被如实拒绝
   （`REMOTE_SESSION_LOCATOR_UNRESOLVED`），不猜、也不静默当成默认根下的会话。
+- **会话里的文件路径属于会话所在位置**：远端会话正文与工具参数给的是远端主机上的绝对路径，打开前必须先按项目根
+  （`locator.remotePath`）归一成 `ProjectFileTarget`（`utils/remoteProjectPath.ts`）再走 `files:*` 的位置分派；
+  直接当本机路径 stat 会把远端主机上存在的文件报成「路径不存在或已失效」。本机系统动作（默认应用 / 文件管理器 /
+  Ctrl+“左键打开”）在远端没有对应物，右键菜单只保留复制类项；目录链接的落点是文件抽屉里的远端目录树
+  （`utils/remoteFolderReveal.ts` 携带 `projectId + nonce`，由该项目的 `useRemoteFileTree` 消费）。
 - 新增后端不是加一个 `if`：先实现 `SessionRuntimeCoordinator` 的窄接口（capabilities 声明能做什么），再在 `CompositeAgentGateway` 注册；不支持的能力（如 DSH/ACP 的 `reloadResources`）必须显式缺席，让 UI 自然不渲染入口。
 
 ## 目录与依赖方向
@@ -44,7 +56,7 @@
 src/
 ├── main/              # Electron 主进程（唯一可访问 Node/主进程能力）
 │   ├── pi/            # pi RPC 进程、认证、模型请求快照、standby 池、enhance 侧车
-│   ├── dsh/ acp/      # 非 pi 后端适配
+│   ├── dsh/ acp/ codex/ # 非 pi 后端与原生协议适配
 │   ├── sessions/      # 会话扫描、导入、SessionRuntimeCoordinator
 │   ├── git/           # GitService；子进程收口 git/gitRun.ts
 │   ├── prompts/ skills/ extensions/ settings/ plugins/   # 各领域 Manager

@@ -3,16 +3,20 @@ import type { RefObject } from "react";
 import type { ChatMessage } from "../../../../../shared/types";
 import type { PendingHistoryMutationKind } from "../../../atoms/session-atoms";
 import { t } from "../../../i18n";
+import { cn } from "../../../lib/utils";
 import { Button } from "../../ui-shadcn/button";
 import { CopyMenu } from "../SurfaceComponents";
 import { formatDuration } from "../TimelineFormat";
 
 export type TurnRowActionsProps = {
-	/** 整轮回复正文（Markdown 源码）；为空时整栏只剩耗时/模型。 */
-	mergedText: string;
+	/**
+	 * 复制/收藏用的正文（Markdown 源码）：默认是本轮**最终回答**，没有最终回答时回退整轮聚合。
+	 * 为空时整栏只剩耗时/模型。
+	 */
+	replyText: string;
 	editing: boolean;
 	containsImageGen: boolean;
-	/** 惰性求值的纯文本（`stripMarkdown` 走正则，只在点「复制为文本」时才跑）。 */
+	/** 惰性求值的纯文本（只在点「复制为文本」时解析 Markdown）。 */
 	resolvePlainText: () => string;
 	/** 复制为图片的截取目标（整轮 `<article>`）。 */
 	targetRef: RefObject<HTMLElement | null>;
@@ -57,7 +61,9 @@ function ZoneDivider() {
 }
 
 export function TurnRowActions(props: TurnRowActionsProps) {
-	const showActions = Boolean(props.mergedText) && !props.editing && !props.pendingKind;
+	// 旧导入文件保存了占位模型名，轮尾与新导入统一显示来源名称。
+	const turnModelLabel = props.turnModel?.provider === "kimi" && props.turnModel.modelId === "kimi-import" ? "kimi code" : props.turnModel?.modelId;
+	const showActions = Boolean(props.replyText) && !props.editing && !props.pendingKind;
 	if (props.pendingKind) {
 		return (
 			<div className="flex min-h-6 items-center gap-1.5 text-xs text-text-secondary" role="status">
@@ -68,36 +74,36 @@ export function TurnRowActions(props: TurnRowActionsProps) {
 	}
 	if (!showActions && !props.showDuration && !props.showTurnModel) return null;
 	return (
-		<div className={`flex min-h-6 items-center gap-1${showActions ? " opacity-55 transition-opacity hover:opacity-100 focus-within:opacity-100" : ""}`}>
+		<div className={`flex min-h-6 items-center gap-1${showActions ? " opacity-55 transition-opacity duration-fast hover:opacity-100 focus-within:opacity-100" : ""}`}>
 			{showActions && (
 				<>
-					{!props.containsImageGen && <CopyMenu resolveText={props.resolvePlainText} markdown={props.mergedText} targetRef={props.targetRef} />}
-					{/* 收藏整轮回复：与复制同源（Markdown 源码），快照落本机收藏页；入口不依赖编辑权限。
+					{!props.containsImageGen && <CopyMenu resolveText={props.resolvePlainText} markdown={props.replyText} targetRef={props.targetRef} />}
+					{/* 收藏整轮回复：与复制同源（最终回答的 Markdown 源码），快照落本机收藏页；入口不依赖编辑权限。
 						    已收藏显示实心星（与右键菜单同一身份），再点即取消。 */}
 					{props.onFavoriteReply && (
 						<Button
 							type="button"
 							variant="ghost"
 							size="icon-sm"
-							className="turn-row-action-btn size-7 rounded-sm text-muted-foreground hover:bg-muted hover:text-foreground"
+							className="turn-row-action-btn size-7 rounded-sm text-muted-foreground hover:scale-105 hover:bg-muted hover:text-foreground active:scale-95"
 							aria-pressed={props.replyFavorited}
-							onClick={() => props.onFavoriteReply?.(props.mergedText, props.replyMessageId)}
+							onClick={() => props.onFavoriteReply?.(props.replyText, props.replyMessageId)}
 							title={props.replyFavorited ? t("favorites.unsaveMessage") : t("favorites.saveMessage")}
 							aria-label={props.replyFavorited ? t("favorites.unsaveMessage") : t("favorites.saveMessage")}
 						>
-							<Star size={14} className={props.replyFavorited ? "fill-current" : undefined} />
+							<Star size={14} className={cn(props.replyFavorited && "fill-current animate-pideck-icon-pop")} />
 						</Button>
 					)}
-					<Button type="button" variant="ghost" size="icon-sm" className="turn-row-action-btn size-7 rounded-sm text-muted-foreground hover:bg-muted hover:text-foreground" onClick={props.onEnterMultiSelect} title={t("app.multiSelectEnter")}>
+					<Button type="button" variant="ghost" size="icon-sm" className="turn-row-action-btn size-7 rounded-sm text-muted-foreground hover:scale-105 hover:bg-muted hover:text-foreground active:scale-95" onClick={props.onEnterMultiSelect} title={t("app.multiSelectEnter")}>
 						<Share size={14} />
 					</Button>
 					{props.onStartEdit && (
-						<Button type="button" variant="ghost" size="icon-sm" className="turn-row-action-btn size-7 rounded-sm text-muted-foreground hover:bg-muted hover:text-foreground" onClick={props.onStartEdit} title={t("common.edit")}>
+						<Button type="button" variant="ghost" size="icon-sm" className="turn-row-action-btn size-7 rounded-sm text-muted-foreground hover:scale-105 hover:bg-muted hover:text-foreground active:scale-95" onClick={props.onStartEdit} title={t("common.edit")}>
 							<SquarePen size={14} />
 						</Button>
 					)}
 					{props.onDeleteReply && (
-						<Button type="button" variant="ghost" size="icon-sm" className="turn-row-action-btn size-7 rounded-sm text-muted-foreground hover:bg-muted hover:text-foreground" onClick={props.onDeleteReply} title={t("common.delete")}>
+						<Button type="button" variant="ghost" size="icon-sm" className="turn-row-action-btn size-7 rounded-sm text-muted-foreground hover:scale-105 hover:bg-muted hover:text-foreground active:scale-95" onClick={props.onDeleteReply} title={t("common.delete")}>
 							<Trash size={14} />
 						</Button>
 					)}
@@ -122,8 +128,8 @@ export function TurnRowActions(props: TurnRowActionsProps) {
 				   字符上限 28ch：等宽字体里 1ch 恰好是一个字符宽，超过按字符截断成省略号；
 				   max-w-[16rem] 只是窄窗口下的硬顶，不让长 id 把操作栏挤走。
 				   title 给全量 provider/model，鼠标移入可看全。 */
-				<span className="min-w-0 max-w-[16rem] truncate font-mono text-body leading-none text-text-tertiary" title={`${props.turnModel.provider}/${props.turnModel.modelId}`} data-turn-model={props.turnModel.modelId}>
-					<span className="block max-w-[28ch] truncate">{props.turnModel.modelId}</span>
+				<span className="min-w-0 max-w-[16rem] truncate font-mono text-body leading-none text-text-tertiary" title={`${props.turnModel.provider}/${turnModelLabel}`} data-turn-model={props.turnModel.modelId}>
+					<span className="block max-w-[28ch] truncate">{turnModelLabel}</span>
 				</span>
 			)}
 		</div>

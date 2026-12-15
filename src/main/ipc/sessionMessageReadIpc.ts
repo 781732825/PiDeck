@@ -4,8 +4,9 @@
  */
 import { ipcMain } from "electron";
 import { ipcChannels } from "../../shared/ipc";
+import { canonicalizeSessionPath, getSessionEnvironment } from "../../shared/sessionIdentity";
 import { createSessionModelPreference } from "../../shared/modelDisplayName";
-import type { SessionRecord, SessionBranchTree, SessionMessagePage, SessionModelPreference } from "../../shared/types";
+import type { SessionBranchTree, SessionMessagePage, SessionModelPreference } from "../../shared/types";
 import { dshUnavailablePageFor } from "../dsh/dshManualStop";
 import { dshRuntimeMissingPageFor } from "../dsh/dshRuntimeMissing";
 import { dshSessionModelPatch } from "../dsh/dshSessionModelSync";
@@ -27,12 +28,14 @@ function parseSessionPageSize(value: unknown): number | undefined {
 	return value;
 }
 
-function parseSessionPageOptions(value: unknown): { beforeEntryId?: string } | undefined {
+function parseSessionPageOptions(value: unknown): { beforeEntryId?: string; includeBeforeEntry?: boolean; afterEntryId?: string } | undefined {
 	if (value === undefined) return undefined;
-	if (!isRecord(value) || Object.keys(value).some((key) => key !== "beforeEntryId")) throw new Error("INVALID_SESSION_PAGE_OPTIONS");
-	if (value.beforeEntryId === undefined) return {};
-	if (typeof value.beforeEntryId !== "string" || !value.beforeEntryId.trim() || value.beforeEntryId.length > 256) throw new Error("INVALID_SESSION_PAGE_OPTIONS");
-	return { beforeEntryId: value.beforeEntryId };
+	if (!isRecord(value) || Object.keys(value).some((key) => key !== "beforeEntryId" && key !== "includeBeforeEntry" && key !== "afterEntryId")) throw new Error("INVALID_SESSION_PAGE_OPTIONS");
+	if (value.beforeEntryId !== undefined && (typeof value.beforeEntryId !== "string" || !value.beforeEntryId.trim() || value.beforeEntryId.length > 256)) throw new Error("INVALID_SESSION_PAGE_OPTIONS");
+	if (value.afterEntryId !== undefined && (typeof value.afterEntryId !== "string" || !value.afterEntryId.trim() || value.afterEntryId.length > 256)) throw new Error("INVALID_SESSION_PAGE_OPTIONS");
+	if (value.includeBeforeEntry !== undefined && typeof value.includeBeforeEntry !== "boolean") throw new Error("INVALID_SESSION_PAGE_OPTIONS");
+	if (value.afterEntryId !== undefined && (value.beforeEntryId !== undefined || value.includeBeforeEntry === true)) throw new Error("INVALID_SESSION_PAGE_OPTIONS");
+	return { ...(typeof value.beforeEntryId === "string" ? { beforeEntryId: value.beforeEntryId } : {}), ...(value.includeBeforeEntry === true ? { includeBeforeEntry: true } : {}), ...(typeof value.afterEntryId === "string" ? { afterEntryId: value.afterEntryId } : {}) };
 }
 
 export type SessionMessageReadIpcDeps = Pick<SessionIpcDeps, "sessionCatalog" | "sessionRuntimeCoordinator" | "agentManager" | "appLogger" | "getMainWindow" | "readImageSessionMessages" | "readRemoteSessionHistoryPage" | "readVideoSessionMessages"> & {
@@ -202,14 +205,25 @@ export function registerSessionMessageReadIpc(deps: SessionMessageReadIpcDeps): 
 		}
 		// 回填 childSessionPath：按 parentSessionPath === 本会话 filePath 收集所有子会话，
 		// 再按子会话名 `${type}#${id前8位}` 精确匹配。
+		// 编排插件的条目 id 是派发 toolCallId（call_xxx），名字匹配永远不中；但它会在
+		// tasks[].sessionFile 里直接给出子会话文件，所以再按 filePath 补一轮精确匹配（#598）。
 		const children = sessionCatalog
 			.listEntries()
 			.filter((e) => e.parentSessionPath === entry.filePath)
 			.map((e) => sessionCatalog.getRecord(e.id))
 			.filter((r): r is NonNullable<typeof r> => r != null);
+		const childByFilePath = new Map<string, (typeof children)[number]>();
+		for (const child of children) {
+			const filePath = child.locator?.kind === "local" ? child.locator.filePath : undefined;
+			if (!filePath) continue;
+			childByFilePath.set(canonicalizeSessionPath(filePath, getSessionEnvironment(child)), child);
+		}
+		// 提示路径来自父会话的编排结果，环境也按父会话算（WSL 项目的子会话同样是 WSL 路径）。
+		const parentEnvironment = getSessionEnvironment({ wsl: entry.environment === "wsl" });
 		for (const record of records) {
 			const namePrefix = `${record.type}#${record.id.slice(0, 8)}`;
-			const child = children.find((s) => (s.title ?? "").startsWith(namePrefix));
+			const hintedChild = record.childSessionPath ? childByFilePath.get(canonicalizeSessionPath(record.childSessionPath, parentEnvironment)) : undefined;
+			const child = children.find((s) => (s.title ?? "").startsWith(namePrefix)) ?? hintedChild;
 			const childSessionPath = child?.locator?.kind === "local" ? child.locator.filePath : undefined;
 			if (childSessionPath) record.childSessionPath = childSessionPath;
 			if (child) record.childSessionId = child.id;
@@ -244,11 +258,19 @@ export function registerSessionMessageReadIpc(deps: SessionMessageReadIpcDeps): 
 		// 路由到远端有界读取（同一个 SessionMessagePage 契约，渲染层无需分叉）。
 		const remoteLocator = entry?.locator?.kind === "ssh" ? entry.locator : undefined;
 		if (remoteLocator) {
+			if (options?.afterEntryId) throw new Error("REMOTE_SESSION_NEWER_PAGE_UNSUPPORTED");
 			// 游标含义：本地页是「活动分支消息下标」，这里是**远端文件字节偏移**（上一个窗口首行的偏移）；
 			// 两者都是 number|null 的同一契约字段。`options.beforeEntryId` 是本地缓存路径的锚点，对远端不适用。
 			if (!readRemoteSessionHistoryPage) throw new Error("REMOTE_SESSION_HISTORY_UNAVAILABLE");
 			try {
-				return await readRemoteSessionHistoryPage({ hostId: remoteLocator.hostId, locator: remoteLocator, ...(typeof before === "number" ? { before } : {}) });
+				return await readRemoteSessionHistoryPage({
+					hostId: remoteLocator.hostId,
+					locator: remoteLocator,
+					...(typeof before === "number" ? { before } : {}),
+					// 跨页活动链种子（渲染层 `diskPage.nextBeforeEntryId`）：远端窗口最后一行未必在活动链上，
+					// 没有它下一页会把 rewind 掉的旧分支当正文（用户看到「顺序乱、夹着别处的对话」）。
+					...(options?.beforeEntryId ? { beforeEntryId: options.beforeEntryId } : {}),
+				});
 			} catch (error) {
 				// 失败必须是**可见的结构化失败**：渲染层靠 reject 显示明确错误态，而不是拿到空页
 				// 当成「这个会话没有历史」（远端路径/命令行/远端 stderr 都不进日志，只记稳定码与身份）。
@@ -260,6 +282,7 @@ export function registerSessionMessageReadIpc(deps: SessionMessageReadIpcDeps): 
 				throw error;
 			}
 		}
+		if (options?.afterEntryId && (entry?.backend === "acp" || entry?.backend === "dsh")) throw new Error("SESSION_NEWER_PAGE_UNSUPPORTED");
 		if (entry?.backend === "acp") return acpMessagePage((await readAcpMessages?.(entry.acpSessionId ?? "")) ?? [], before, pageSize);
 		// 顺序要求（2026-10 修复）：本机路径解析必须在远端分流之后 —— ssh 条目的 filePath 在规范化时
 		// 已被清空，一旦远端分支被挪到它后面就会变成不可达的死代码。合并后本机路径就是 dev 的
@@ -309,7 +332,7 @@ export function registerSessionMessageReadIpc(deps: SessionMessageReadIpcDeps): 
 			// 未命中（缓存未覆盖/非活跃会话）回退 SessionHistoryReader 读文件。
 			// 注意：缓存按 transient agentId 键控，必须经 coordinator 把稳定 sessionId
 			// 解析成当前运行时 agentId；解析不到（非活跃/终端绑定）直接走文件路径。
-			if (options?.beforeEntryId || typeof before === "number") {
+			if ((options?.beforeEntryId || typeof before === "number") && !options?.includeBeforeEntry && !options?.afterEntryId) {
 				const target = sessionRuntimeCoordinator.getTarget(sessionId);
 				if (target) {
 					const cached = await agentManager
@@ -322,7 +345,7 @@ export function registerSessionMessageReadIpc(deps: SessionMessageReadIpcDeps): 
 					if (cached) return cached;
 				}
 			}
-			page = await agentManager.readSessionDisplayTurnPage(entry.filePath, sessionId, before, pageSize, options?.beforeEntryId, { projectId: entry.projectId });
+			page = await agentManager.readSessionDisplayTurnPage(entry.filePath, sessionId, before, pageSize, options?.beforeEntryId, { projectId: entry.projectId, includeBeforeEntry: options?.includeBeforeEntry, afterEntryId: options?.afterEntryId });
 			await backfillHistoricalSessionMetadata(sessionId, page);
 			return page;
 		} catch (error) {

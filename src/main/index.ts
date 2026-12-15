@@ -21,7 +21,7 @@ import { AgentProfileStore } from "./agents/AgentProfileStore";
 import { FavoritesStore } from "./favorites/FavoritesStore";
 import { SessionGroupStore } from "./sessionGroups/sessionGroupStore";
 import { LinkedSessionServer } from "./linkedSessions/LinkedSessionServer";
-import { LinkedSessionService, lastAssistantTextSince } from "./linkedSessions/LinkedSessionService";
+import { LinkedSessionService, lastAssistantTextSince, linkedSessionDraftPreferences, linkedSessionInfoFromEntry } from "./linkedSessions/LinkedSessionService";
 import { LinkedSessionStore } from "./linkedSessions/LinkedSessionStore";
 import { registerLinkedSessionsIpc } from "./ipc/linkedSessionsIpc";
 import { AgentInvokeService } from "./agents/AgentInvokeService";
@@ -73,7 +73,7 @@ import { APP_DISPLAY_NAME, initializeAppBrand } from "./utils/appBrand";
 import { migrateDevUserData } from "./projects/devUserDataMigration";
 import { isMainWindowFocused, shouldAlertNow } from "./notifications/alertFocusGate";
 import { buildToastXml, notificationLaunchUrl, resolveNotificationLogoUri } from "./notifications/notificationToast";
-import { notifyAskPending as notifyAgentAskPending, notifySessionFinished, type AgentToastDeps } from "./notifications/agentToast";
+import { notifyAskPending as notifyAgentAskPending, notifySessionFinished, shouldSuppressDesktopAlerts, type AgentToastDeps } from "./notifications/agentToast";
 import { extractFocusTargetFromArgv } from "./utils/focusTarget";
 import type { Project, StartupWindowMode } from "../shared/types";
 import { isLocalProject, isRemoteProject } from "../shared/projectLocation";
@@ -99,6 +99,8 @@ const isE2E = process.env.PIDECK_E2E === "1";
 // PIDECK_E2E_WINDOW_MODE=visible 给 window-memory / quick-task 这类需要真实几何的用例回退。
 const e2eWindowPlacement = resolveE2EWindowPlacement(isE2E, process.env.PIDECK_E2E_WINDOW_MODE);
 if (isE2E) {
+	const e2eHomeDir = process.env.PIDECK_E2E_HOME_DIR?.trim();
+	if (e2eHomeDir && isAbsolute(e2eHomeDir)) app.setPath("home", e2eHomeDir);
 	// 屏幕外窗口会被 Windows 原生遮挡判定当成不可见 → 渲染/定时器节流，Playwright 点击与截图会卡住。
 	for (const switchName of E2E_RENDERING_SWITCHES) app.commandLine.appendSwitch(switchName);
 }
@@ -145,16 +147,14 @@ const devDataMode: DataEnvMode | null = updateChannel === "dev" ? (readDataEnvDe
 // 此处只迁移正式根；调试态与 Dev 独立环境在读取决策指针前由 migrateDevUserData 迁移。
 const packagedAppDataDir = app.getPath("appData");
 const fallbackSharedDataDir = resolvePackagedUserDataDir({ appData: packagedAppDataDir });
-if (app.isPackaged && !gatedExplicitUserDataDir) {
-	// 必须在通道决策分流之前迁移：迁移结果本身决定共用目录的最终落点
-	// （改名成功 → PiDeck，失败 → 留在旧根，两者都喂给 resolveAppUserDataDir）。
-	userDataNameMigrationResult = runUserDataNameMigration({
-		appDataDir: packagedAppDataDir,
-		homeDir: app.getPath("home"),
-		portableOrExplicit: isPortablePackagedEnv(),
-	});
-	recordUserDataNameMigrationNotice(userDataNameMigrationResult);
-}
+userDataNameMigrationResult = migratePackagedUserData({
+	appDataDir: packagedAppDataDir,
+	homeDir: app.getPath("home"),
+	isPackaged: app.isPackaged,
+	explicitDir: gatedExplicitUserDataDir,
+	portableOrExplicit: isPortablePackagedEnv(),
+});
+if (userDataNameMigrationResult) recordUserDataNameMigrationNotice(userDataNameMigrationResult);
 app.setPath(
 	"userData",
 	resolveAppUserDataDir({
@@ -303,7 +303,8 @@ import type {
 } from "../shared/types";
 import { msUntilNextThemeBoundary, resolveAppColorScheme } from "../shared/themeSchedule";
 import { ProjectStore } from "./projects/ProjectStore";
-import { runUserDataNameMigration, recordUserDataNameMigrationNotice, type UserDataNameMigration } from "./projects/userDataNameMigration";
+import { recordUserDataNameMigrationNotice, type UserDataNameMigration } from "./projects/userDataNameMigration";
+import { migratePackagedUserData } from "./projects/packagedUserDataMigration";
 import { shouldAutoRegisterForeignCwd } from "./projects/projectPathPolicy";
 import { defaultPathCheck } from "./projects/projectPresence";
 import { FileSystemService } from "./fs/FileSystemService";
@@ -362,6 +363,8 @@ import { SessionCatalog, canAttachRuntimeMetadata } from "./sessions/SessionCata
 import { waitForSessionRunEnd } from "./sessions/sessionRunWaiter";
 import { aggregateDshProxyMode, buildHostProxyEnvPatch, resolveAcpProxySettings, resolveDshHostProxyMode, resolveEffectiveSessionProxyMode } from "./sessions/sessionProxyPolicy";
 import { SessionRuntimeCoordinator, type SessionRuntimeBinding } from "./sessions/SessionRuntimeCoordinator";
+import { createActivationStartingEvent, createUnboundActivationRuntimeEvent } from "./sessions/runtime/activationRuntimeEvents";
+import { emitReplacementSnapshot } from "./sessions/runtime/replacementRuntimeSnapshot";
 import { migrateMergedSessionPinnedIds } from "./sessions/sessionPinnedIdsMigration";
 import { IdleAgentReleaser } from "./sessions/IdleAgentReleaser";
 import { VisibleSessionRegistry, shouldDeliverLiveStreamToMainWindow } from "./sessions/visibleSessionRegistry";
@@ -485,6 +488,7 @@ import { createRemoteSessionHistoryReader } from "./remote/RemoteSessionHistoryR
 import { createRemoteSessionArchive } from "./remote/RemoteSessionArchive";
 import { createRemoteSessionDelete } from "./remote/RemoteSessionDelete";
 import { createRemotePiConfigBackend } from "./config/RemotePiConfigBackend";
+import { createRemotePiConfigTransport } from "./config/RemotePiConfigTransport";
 import { createRemoteSessionHistoryWriter, type RemoteSessionMessageMutationPort } from "./remote/RemoteSessionHistoryWriter";
 import { exportRemoteSessionHtml, REMOTE_SESSION_EXPORT_LIMITS } from "./remote/RemoteSessionHtmlExport";
 import { createRemoteSessionScanner, type RemoteSessionCommandTransportPort } from "./sessions/RemoteSessionScanner";
@@ -1264,15 +1268,7 @@ function setupLinkedSessions(): void {
 		getSession: (sessionId) => {
 			const entry = sessionCatalog.get(sessionId);
 			if (!entry) return undefined;
-			return {
-				id: entry.id,
-				projectId: entry.projectId,
-				title: entry.title,
-				backend: entry.backend ?? "pi",
-				environment: entry.environment,
-				...(entry.wslDistro ? { wslDistro: entry.wslDistro } : {}),
-				...(entry.wslUser ? { wslUser: entry.wslUser } : {}),
-			};
+			return linkedSessionInfoFromEntry(entry);
 		},
 		createDraft: async ({ parent, title }) => {
 			const draft = await sessionCatalog.createDraft({
@@ -1281,6 +1277,7 @@ function setupLinkedSessions(): void {
 				environment: parent.environment,
 				...(parent.wslDistro ? { wslDistro: parent.wslDistro } : {}),
 				...(parent.wslUser ? { wslUser: parent.wslUser } : {}),
+				...linkedSessionDraftPreferences(parent),
 				source: "pi",
 				// 标题是开会话的 agent 起的终态名，不让自动标题覆盖（子会话靠标题在侧栏里被认出来）。
 				titleOrigin: "manual",
@@ -1574,23 +1571,11 @@ function findRuntimeTab(agentId: string): AgentTab | undefined {
 }
 
 function emitReplacementState(binding: SessionRuntimeBinding, includeMessages: boolean): void {
-	// 多后端查找：ACP/DSH 的 tab 不在 pi AgentManager 里。此前只查 agentManager，
-	// 查不到直接 return，导致换绑/重启后的状态+消息窗口重下发对 ACP/DSH 全部静默失效
-	//（渲染层停在旧 runtime 的窗口/live 身份，重启后编辑/删除/重发定位失败）。
-	// 2027-03 审计发现 B；`findRuntimeTab` 里保留了 composite 未装配时的 pi 回退。
-	const tab = findRuntimeTab(binding.agentId);
-	if (!tab) return;
-	emitSessionRuntimeEvent(binding.agentId, agentEventTags.agentsState, tab);
-	if (includeMessages) {
-		// 与 flush 同一窗口协议：只下发显示窗口段 + windowStart/totalLength/fileVersion，
-		// 渲染层合并逻辑一处生效（窗口前历史由 disk 轮次分页 prepend）；
-		// ACP/DSH 无窗口实现时为全量（live 列表有界，协议兼容：无 windowStart = 全窗口）。
-		const messageWindow = compositeAgentGateway?.getMessageWindow(binding.agentId) ?? agentManager.getMessageWindow(binding.agentId);
-		emitSessionRuntimeEvent(binding.agentId, agentEventTags.agentsMessage, {
-			agentId: binding.agentId,
-			...messageWindow,
-		});
-	}
+	emitReplacementSnapshot(binding.agentId, includeMessages, {
+		findTab: findRuntimeTab,
+		getMessageWindow: (agentId) => compositeAgentGateway?.getMessageWindow(agentId) ?? agentManager.getMessageWindow(agentId),
+		emit: emitSessionRuntimeEvent,
+	});
 }
 
 /**
@@ -1605,14 +1590,7 @@ function emitReplacementState(binding: SessionRuntimeBinding, includeMessages: b
  * 合成模式；不经过 observeRuntimeEvent/automation，避免合成状态驱动运行编排。
  */
 function emitSessionActivating(sessionId: string): void {
-	sendSessionRuntimeEnvelope({
-		kind: "event",
-		sessionId,
-		agentId: "",
-		runtimeGeneration: sessionRuntimeCoordinator.currentRuntimeGeneration(sessionId),
-		sourceChannel: agentEventTags.agentsState,
-		payload: { status: "starting" },
-	});
+	sendSessionRuntimeEnvelope(createActivationStartingEvent(sessionId, sessionRuntimeCoordinator, agentEventTags.agentsState, Date.now()));
 }
 
 async function readCatalogSessionReferenceMessages(sessionId: string) {
@@ -2484,14 +2462,13 @@ async function prepareMainPreloadPath() {
 
 const BROWSER_PANEL_PARTITION = BROWSER_PANEL_PARTITION_SHARED;
 
-// 浏览器面板 webview 宿主管线（partition 权限/导航默认拒绝 + will/did-attach 加固与 guest 接管）
-// 已搬到 window/browserPanelHost.ts：依赖全部延迟读取（appLogger / browserAgentService 均在
-// whenReady 装配阶段才赋值）。
+// 浏览器面板宿主的依赖在 whenReady 阶段才就绪。
 const browserPanelHostDeps: BrowserPanelHostContext = {
 	getAppLogger: () => appLogger,
 	getBrowserAgentService: () => browserAgentService,
 	handleWindowZoomShortcut,
 	openExternalUrl,
+	openLinkLabel: () => mainCopy("browser.openLinkInBrowser"),
 };
 
 // 建窗所需宿主状态：单例与启动装配仍归本文件，建窗实现搬进 window/mainWindow.ts。
@@ -3112,16 +3089,7 @@ function registerIpc() {
 	 * Phase 5 remote config scope (Batch A)：每个 ssh 目标都是某台就绪主机的一次 helper 请求，主机经与远端其它面
 	 * 相同的服务解析，断连/被替换时 fail closed 成 HOST_NOT_READY 而不是读本机；这一批只做路由与校验。
 	 */
-	const remotePiConfig = remoteFeatureEnabled
-		? createRemotePiConfigBackend({
-				request: async (hostId, method, params) => {
-					const pending = remoteHostServiceIfEnabled();
-					if (pending === undefined) throw new Error("REMOTE_CONFIG_UNAVAILABLE");
-					const service = await pending;
-					return service.request(hostId, method, params, { timeoutMs: 15_000 });
-				},
-			})
-		: undefined;
+	const remotePiConfig = remoteFeatureEnabled ? createRemotePiConfigBackend(createRemotePiConfigTransport(remoteHostServiceIfEnabled)) : undefined;
 
 	const { readRemoteSessionHistoryPage, remotePiModelCatalog, remoteModelCatalogForProject, exportRemoteCatalogSessionHtml, remoteSessionArchive, remoteSessionDelete, videoSessionStore } = registerMediaSessionStack({
 		agentManager,
@@ -3142,7 +3110,7 @@ function registerIpc() {
 		remotePiConfig,
 		runPinnedRemoteCommand,
 	});
-	registerSessionsStack({
+	const scheduleAcpCatalogRefresh = registerSessionsStack({
 		// 会话 ↔ 智能体绑定：绑定的会话每次发送注入角色设定（pi 隐藏 agentMessage，
 		// dsh/acp 退化为可见前缀，由 sessionIpc 的 composeAgentInstruction 统一组合）。
 		acpAgentManager,
@@ -3214,6 +3182,7 @@ function registerIpc() {
 	});
 
 	startPrewarm({
+		scheduleAcpCatalogRefresh,
 		appLogger,
 		getExtensionManager: () => extensionManager,
 		getSessionScanner: () => sessionScanner,
@@ -3869,8 +3838,7 @@ app
 				},
 				onExit: () => {
 					// 关闭浮窗：退出悬浮球模式，回主窗口
-					settingsStore.update({ floatingBallEnabled: false });
-					floatingController?.hide();
+					void floatingController?.setEnabled(false).catch(() => undefined);
 					focusMainWindow();
 				},
 				onCollapse: () => {
@@ -4159,7 +4127,10 @@ app
 			{ referenceGuard: referenceWriteGuard },
 		);
 		automationStore = new AutomationStore(join(app.getPath("userData"), "automation.json"));
-		const automationStorePreload = automationStore.load();
+		const automationStorePreload = automationStore.load().catch((error: unknown) => {
+			void appLogger.error("automation", "Could not load automation.json; automation is disabled for this launch", error);
+			return null;
+		});
 		// 智能体：配置存储（userData/agent-profiles.json）。load 内部做旧数据归一化与
 		// 内置翻译智能体补种；与 sessionCatalog 并行加载，不额外拖慢启动。
 		agentProfileStore = new AgentProfileStore(join(app.getPath("userData"), "agent-profiles.json"));
@@ -4178,7 +4149,7 @@ app
 			const win = mainWindow;
 			if (win && !win.isDestroyed()) win.webContents.send(ipcChannels.sessionGroupsChanged, null);
 		});
-		await Promise.all([sessionCatalog.load(), automationStorePreload, agentProfileStorePreload, favoritesStorePreload, sessionGroupStorePreload]);
+		const [, automationSnapshot] = await Promise.all([sessionCatalog.load(), automationStorePreload, agentProfileStorePreload, favoritesStorePreload, sessionGroupStorePreload]);
 		// 云同步装配（构造 → initialize → 退出清理登记）整体搬到 startup/cloudSync.ts：
 		// 这里原位调用，构造与登记次序不变。
 		await startCloudSync({
@@ -4294,6 +4265,8 @@ app
 			gitService,
 			logger: appLogger,
 			notifyRunFinished: (run, task) => {
+				// 测试态静默：与会话完成通知同一道门禁（见 notifications/agentToast.ts）。
+				if (shouldSuppressDesktopAlerts()) return;
 				const settings = settingsStore.get();
 				if (!settings.enableNotifications || !Notification.isSupported()) return;
 				// 仅失焦提醒：窗口在前台时不弹系统通知（设置默认关闭时不生效）
@@ -4335,12 +4308,13 @@ app
 		automationScheduler.setTriggerHandler(async (task, scheduledFor, trigger) => {
 			await automationRunCoordinator?.enqueueRun(task, scheduledFor, trigger);
 		});
-		automationScheduler.start();
+		if (automationSnapshot) automationScheduler.start();
 		quitCleanup.register("automation", () => {
-			automationScheduler?.stop();
+			const checkpoint = automationScheduler?.stop();
 			automationRunCoordinator?.dispose();
 			automationScheduler = null;
 			automationRunCoordinator = null;
+			return checkpoint;
 		});
 		setupLinkedSessions();
 		// 闲置 agent 自动释放（内存优化）：轮询 agents.list() 自记 idle 时长，释放走
@@ -4414,8 +4388,12 @@ app
 		compositeAgentGateway.onOutput((sourceChannel, payload) => {
 			if (sourceChannel === agentEventTags.agentsState && Array.isArray(payload)) {
 				for (const tab of payload) {
-					if (tab && typeof tab === "object" && typeof tab.id === "string") {
-						emitSessionRuntimeEvent(tab.id, sourceChannel, tab);
+					if (!tab || typeof tab !== "object" || typeof tab.id !== "string") continue;
+					const forwarded = emitSessionRuntimeEvent(tab.id, sourceChannel, tab);
+					const sessionId = typeof tab.deckSessionId === "string" ? tab.deckSessionId : undefined;
+					if (!forwarded) {
+						const activationEvent = createUnboundActivationRuntimeEvent(sessionRuntimeCoordinator, sessionId, sourceChannel, tab);
+						if (activationEvent) sendSessionRuntimeEnvelope(activationEvent);
 					}
 				}
 				return;
@@ -4623,7 +4601,7 @@ app
 			void appLogger.warn("web", "Web service disabled after apply failure", {
 				error: error instanceof Error ? error.message : String(error),
 			});
-			void settingsStore.update({ webServiceEnabled: false });
+			void settingsStore.update({ webServiceEnabled: false }).catch(() => undefined);
 		});
 		// 外网访问初始探测：探测二进制/登录态与既有 serve 配置（只读），不自动拉起任何渠道
 		void remoteAccessManager

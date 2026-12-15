@@ -11,7 +11,7 @@
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)
 ![Electron](https://img.shields.io/badge/Electron-43.8.7-47848f)
 ![React](https://img.shields.io/badge/React-19-61dafb)
-![Version](https://img.shields.io/badge/version-0.13.2-blue)
+![Version](https://img.shields.io/badge/version-0.14.5-blue)
 
 国内 AtomGit 托管：https://atomgit.com/ayuayue/PiDeck
 <!-- 预留 AtomGit G-Star 徽章位（替换占位链接后启用）
@@ -50,7 +50,7 @@
   - [📑 目录](#-目录)
   - [✨ 核心亮点](#-核心亮点)
   - [📋 更新日志](#-更新日志)
-    - [v0.13.2 更新亮点](#v0132-更新亮点)
+    - [v0.14.3 更新亮点](#v0143-更新亮点)
   - [🧩 功能总览](#-功能总览)
     - [工作区与项目](#工作区与项目)
     - [会话与对话](#会话与对话)
@@ -92,10 +92,18 @@
 
 ## 📋 更新日志
 
-> **最新版本 v0.13.2**（2026-11-21）
+> **最新版本 v0.14.5**（2026-12-14）
 
-### v0.13.2 更新亮点
-- ✨ **远端 Git 请求保留受理时的超时预算**
+### v0.14.5 更新亮点
+- 🚀 **发现并恢复 Codex 与 CodeBuddy 原生会话**
+- 🚀 **Antigravity 配额与重置倒计时**
+- 🚀 **更完整的会话起始输入框**
+- 🚀 **可自定义输入框用量指标**
+- 🚀 **工作台操作反馈更明确**
+- ✨ **ACP 会话发现与切换更可靠**
+- ✨ **ACP 工具使用与流式状态保持准确**
+- ✨ **取消自动化任务后保持终态**
+- ✨ **编辑器调整文件大小限制时保留未保存修改**
 
 [查看完整更新日志 →](CHANGELOG.zh-CN.md)
 
